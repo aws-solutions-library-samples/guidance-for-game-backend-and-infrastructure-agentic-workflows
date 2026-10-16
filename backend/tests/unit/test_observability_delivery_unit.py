@@ -1765,6 +1765,7 @@ case "$svc $op" in
       *GuardrailVersion*) echo "1";;
       *CostReportSnapshotTableName*) echo "game-agent-cost-snapshots";;
       *AgentCoreExecutionRoleArn*) echo "arn:aws:iam::123456789012:role/example-exec";;
+      *AgentCoreCodeBuildRoleArn*) echo "arn:aws:iam::123456789012:role/example-codebuild";;
       *FrontendRepositoryUri*) echo "123456789012.dkr.ecr.us-west-2.amazonaws.com/example";;
       *ServiceUrl*) echo "${STUB_SERVICE_URL:-example.us-west-2.elb.amazonaws.com}";;
       *LoadBalancerArn*) echo "arn:aws:elasticloadbalancing:us-west-2:123456789012:loadbalancer/app/example/00";;
