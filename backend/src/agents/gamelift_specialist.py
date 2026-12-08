@@ -32,6 +32,7 @@ from agents.gamelift_projections import (
     project_fleet_capacity,
     project_fleet_utilization,
     project_scaling_policies,
+    with_data_notice,
 )
 from agents.optimized_prompts import get_optimized_gamelift_prompt
 from config.settings import AWS_REGION, BOTO3_CLIENT_CONFIG, GAMELIFT_KB_ID
@@ -799,7 +800,7 @@ def get_scaling_policies(fleet_id: str) -> dict:  # type: ignore
         response = client.describe_scaling_policies(FleetId=fleet_id)
     except Exception as e:
         log_sanitized_failure("describe_scaling_policies", uuid.uuid4().hex, e)
-        return error_result("ScalingPolicies", e)
+        return with_data_notice(error_result("ScalingPolicies", e))
     return project_scaling_policies(response)
 
 
