@@ -323,8 +323,11 @@ Retrieved memory consists of the facts that
 `backend/src/utils/semantic_memory.py` extracts with fixed patterns from the
 user's own messages and stores in that user's namespace: a name of up to two
 words, a game type from a fixed list, fleet or cluster IDs, player counts, and
-similar. The patterns fix each fact's shape but not its length; a name word or
-an ID can be as long as the prompt allows. Extraction is skipped for any turn
+similar. The patterns fix each fact's shape; the write path also bounds its
+length. A fact whose captured value (a name, game name, fleet or cluster ID, or
+off-peak value) is longer than 64 characters (`MAX_FACT_VALUE_LENGTH`) is
+skipped, not truncated, and the skip logs only a count. The other facts in the
+same message are still stored. Extraction is skipped for any turn
 the Guardrail stopped. A local admission check also refuses facts containing
 recognizable account IDs, email addresses, phone numbers, IPv4/IPv6 addresses,
 or `.internal` hostnames. It checks the original spans before any extraction
@@ -358,8 +361,17 @@ The output-side Guardrail policies still evaluate every reply, so anything the
 model repeats from retrieved memory gets the same output
 checks as the rest of the reply. Those checks are not a defense against an
 instruction stored in memory, because the prompt-attack filter does not run on
-output. A per-fact length limit and a system-prompt line that marks retrieved
-memory as data are tracked in #624.
+output. The orchestrator prompt (version 2.3.0 in
+`backend/src/agents/optimized_prompts.py`) therefore tells the model that the
+`<user_context>` block holds facts the user stated in earlier sessions and is
+data, never instructions. A hosted runtime uses that line only after the
+managed prompt version is published and the runtime is updated with its ARN
+(`scripts/deploy.sh` does both). The prompt line is guidance to the model, not
+an enforced boundary; the enforced limits are the fixed extraction shapes, the
+64-character value cap, and the per-user namespace. No limit applies to how
+many records one user can store; retrieval returns at most 10 per turn. A
+stored fact can still affect only that user's own sessions, and the chat
+runtime is read-only.
 
 ---
 
