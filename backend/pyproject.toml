@@ -44,7 +44,7 @@ dependencies = [
     "rfc8785>=0.1.4",
 
     # OpenTelemetry / ADOT for AgentCore observability
-    "aws-opentelemetry-distro>=0.22.0",
+    "aws-opentelemetry-distro>=0.24.0",
     "opentelemetry-instrumentation>=0.66b1",
 
     # Process monitoring
