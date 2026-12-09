@@ -49,15 +49,33 @@ jobs:
       with:
         python-version: '3.13'
 
-    - name: Verify deployment requirements match lockfile
+    # backend/requirements.txt is the committed deployment export of uv.lock.
+    # Dependabot's uv updater changes only the lock (#817), so its PRs always
+    # drift here. Record the drift and test the regenerated export instead of
+    # stopping, so reviewers still see the script and unit test results for the
+    # bump. The last step of this job still fails until the export is committed.
+    - name: Check deployment requirements against the lockfile
+      id: requirements
       working-directory: ./backend
       shell: bash
       run: |
         uv export --frozen --format requirements-txt --no-dev --no-hashes \
           --output-file /tmp/backend-requirements.txt > /dev/null
+        status=0
         diff -u \
           <(grep -Ev '^[[:space:]]*(#|$)' requirements.txt) \
-          <(grep -Ev '^[[:space:]]*(#|$)' /tmp/backend-requirements.txt)
+          <(grep -Ev '^[[:space:]]*(#|$)' /tmp/backend-requirements.txt) \
+          > /tmp/backend-requirements.diff || status=$?
+        if [ "$status" -eq 0 ]; then
+          echo "drift=false" >> "$GITHUB_OUTPUT"
+        elif [ "$status" -eq 1 ]; then
+          cat /tmp/backend-requirements.diff
+          cp /tmp/backend-requirements.txt requirements.txt
+          echo "drift=true" >> "$GITHUB_OUTPUT"
+          echo "::warning file=backend/requirements.txt::requirements.txt does not match uv.lock. Later steps use the regenerated export; the job fails at the end."
+        else
+          exit "$status"
+        fi
 
     - name: Run repository script tests
       run: python3 -m unittest discover -s scripts/test -p 'test_*.py' -v
@@ -72,6 +90,27 @@ jobs:
     - name: Run backend unit tests
       working-directory: ./backend
       run: uv run pytest -m unit -v --tb=short
+
+    - name: Require the committed requirements export to match the lockfile
+      if: ${{ !cancelled() && steps.requirements.outputs.drift == 'true' }}
+      shell: bash
+      run: |
+        regenerate='cd backend && uv export --frozen --format requirements-txt --no-dev --no-hashes --output-file requirements.txt'
+        echo "::error file=backend/requirements.txt::requirements.txt does not match uv.lock. Regenerate it, then commit and push: $regenerate"
+        {
+          echo "### backend/requirements.txt does not match uv.lock"
+          echo ""
+          echo "Regenerate the deployment export, then commit and push it:"
+          echo ""
+          echo '```bash'
+          echo "$regenerate"
+          echo '```'
+          echo ""
+          echo '```diff'
+          cat /tmp/backend-requirements.diff
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit 1
 
   frontend-tests:
     if: github.event_name != 'schedule'
