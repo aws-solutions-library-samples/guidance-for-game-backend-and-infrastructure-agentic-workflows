@@ -781,7 +781,7 @@ The two container workloads use the following base images:
 
 | Container | Base Image | Pinning |
 |-----------|------------|---------|
-| Frontend | `node:18-alpine` | Tag-based (mutable) |
+| Frontend | `public.ecr.aws/amazonlinux/amazonlinux:2023-minimal` + AL2023 `nodejs24` | Tag-based (mutable); the build runs `microdnf upgrade` |
 | Backend | `ghcr.io/astral-sh/uv:python3.13-bookworm-slim` | Tag-based (mutable) |
 
 **Update strategy**: Base image tags are mutable, so each redeployment (`deploy.sh`) pulls the latest patched version of the tag. Dependabot monitors base images and opens PRs when updates are available.
