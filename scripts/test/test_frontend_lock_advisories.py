@@ -54,6 +54,14 @@ RANGE_OVERRIDE_MINIMUM_PATCHED = {
     "glob": ((14, 0, 6), "GHSA-qxr8-q827-836c, GHSA-c6wh-w8c3-cv3g, GHSA-3g3m-2fjr-6pw4"),
 }
 
+# Package -> {major: (first patched version, advisories)}. The advisory affects one major
+# line only, and other majors stay in the lockfile, so only copies on that line are
+# checked. glob 14 requires minimatch ^11.0.8, and npm keeps glob's nested copy at
+# 11.0.8 unless the minimatch@<range> override in ui/package.json raises it.
+MAJOR_LINE_MINIMUM_PATCHED = {
+    "minimatch": {11: ((11, 0, 10), "GHSA-3924-r96c-gp9w")},
+}
+
 # Package scope -> what declaring it cost. Nothing in ui/ imports or preloads an
 # OpenTelemetry package: the container starts `node server.js` with no preload, and
 # Next.js uses its bundled copy of @opentelemetry/api when none is installed.
@@ -166,6 +174,22 @@ class FrontendLockAdvisoryTests(unittest.TestCase):
                     minimum,
                     f"override {key!r} = {spec!r} admits releases affected by {advisories}",
                 )
+
+    def test_each_affected_major_line_resolves_to_a_patched_version(self) -> None:
+        for name, lines in MAJOR_LINE_MINIMUM_PATCHED.items():
+            copies = _installed_copies(self.lock, name)
+            for major, (minimum, advisories) in lines.items():
+                on_line = {path: version for path, version in copies.items() if _version_tuple(version)[0] == major}
+                self.assertTrue(
+                    on_line,
+                    f"no {name} {major}.x copy is left in the lockfile; remove it from MAJOR_LINE_MINIMUM_PATCHED",
+                )
+                for path, version in on_line.items():
+                    self.assertGreaterEqual(
+                        _version_tuple(version),
+                        minimum,
+                        f"{path} resolves to {version}, below the release that fixes {advisories}",
+                    )
 
     def test_unused_package_scopes_stay_undeclared(self) -> None:
         declared = {name for field in DEPENDENCY_FIELDS for name in self.package.get(field, {})}
