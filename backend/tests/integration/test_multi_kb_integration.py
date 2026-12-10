@@ -16,6 +16,7 @@ from agents.cost_specialist import cost_agent
 from agents.eks_specialist import eks_agent
 from agents.financial_guard import contains_unvalidated_financial_content
 from agents.gamelift_specialist import gamelift_agent
+from config.settings import AWS_REGION
 
 
 def assert_no_agent_error(response: str) -> None:
@@ -266,7 +267,13 @@ class TestMultiKBGracefulDegradation:
 @pytest.mark.integration
 @pytest.mark.cloud
 class TestKBRetrievalQuality:
-    """Test KB retrieval quality and relevance."""
+    """Test KB retrieval quality and relevance.
+
+    Each test binds the retrieve tool to ``config.settings.AWS_REGION``, the
+    same Region the specialists pass (``agents.base_specialist``). A Knowledge
+    Base exists only in the Region it was deployed to, so a literal Region here
+    fails every assertion outside that one Region (issue #845).
+    """
 
     @pytest.mark.skipif(not os.getenv("GBAW_GAMELIFT_KB_ID"), reason="GameLift KB not deployed")
     def test_gamelift_kb_retrieval_relevance(self):
@@ -275,7 +282,7 @@ class TestKBRetrievalQuality:
         from utils.kb_tools import create_kb_retrieve_tool
 
         kb_id = os.getenv("GBAW_GAMELIFT_KB_ID")
-        retrieve = create_kb_retrieve_tool(kb_id, "us-west-2")
+        retrieve = create_kb_retrieve_tool(kb_id, AWS_REGION)
 
         # Query for specific GameLift topic
         result = retrieve("GameLift auto-scaling policies")
@@ -296,7 +303,7 @@ class TestKBRetrievalQuality:
         from utils.kb_tools import create_kb_retrieve_tool
 
         kb_id = os.getenv("GBAW_EKS_KB_ID")
-        retrieve = create_kb_retrieve_tool(kb_id, "us-west-2")
+        retrieve = create_kb_retrieve_tool(kb_id, AWS_REGION)
 
         # Query for specific EKS topic
         result = retrieve("EKS pod autoscaling")
@@ -317,7 +324,7 @@ class TestKBRetrievalQuality:
         from utils.kb_tools import create_kb_retrieve_tool
 
         kb_id = os.getenv("GBAW_COST_KB_ID")
-        retrieve = create_kb_retrieve_tool(kb_id, "us-west-2")
+        retrieve = create_kb_retrieve_tool(kb_id, AWS_REGION)
 
         # Query for specific cost topic
         result = retrieve("EC2 Spot instance savings")
