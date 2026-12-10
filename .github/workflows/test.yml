@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Merge queue: run the checks for each queued merge group. Required checks
+  # must report on the queue's temporary branch, or queued PRs never merge.
+  merge_group:
+    types: [checks_requested]
   # Scheduled vulnerability scan of main: grype's advisory DB updates daily, so
   # a new GHSA against deps already in our lockfiles can start failing PRs at
   # any time (e.g. GHSA-29w2-fq35-v728 / #247). The cron catches that within a
@@ -40,7 +44,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Install uv
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       with:
         version: "latest"
 
@@ -49,15 +53,33 @@ jobs:
       with:
         python-version: '3.13'
 
-    - name: Verify deployment requirements match lockfile
+    # backend/requirements.txt is the committed deployment export of uv.lock.
+    # Dependabot's uv updater changes only the lock (#817), so its PRs always
+    # drift here. Record the drift and test the regenerated export instead of
+    # stopping, so reviewers still see the script and unit test results for the
+    # bump. The last step of this job still fails until the export is committed.
+    - name: Check deployment requirements against the lockfile
+      id: requirements
       working-directory: ./backend
       shell: bash
       run: |
         uv export --frozen --format requirements-txt --no-dev --no-hashes \
           --output-file /tmp/backend-requirements.txt > /dev/null
+        status=0
         diff -u \
           <(grep -Ev '^[[:space:]]*(#|$)' requirements.txt) \
-          <(grep -Ev '^[[:space:]]*(#|$)' /tmp/backend-requirements.txt)
+          <(grep -Ev '^[[:space:]]*(#|$)' /tmp/backend-requirements.txt) \
+          > /tmp/backend-requirements.diff || status=$?
+        if [ "$status" -eq 0 ]; then
+          echo "drift=false" >> "$GITHUB_OUTPUT"
+        elif [ "$status" -eq 1 ]; then
+          cat /tmp/backend-requirements.diff
+          cp /tmp/backend-requirements.txt requirements.txt
+          echo "drift=true" >> "$GITHUB_OUTPUT"
+          echo "::warning file=backend/requirements.txt::requirements.txt does not match uv.lock. Later steps use the regenerated export; the job fails at the end."
+        else
+          exit "$status"
+        fi
 
     - name: Run repository script tests
       run: python3 -m unittest discover -s scripts/test -p 'test_*.py' -v
@@ -73,6 +95,27 @@ jobs:
       working-directory: ./backend
       run: uv run pytest -m unit -v --tb=short
 
+    - name: Require the committed requirements export to match the lockfile
+      if: ${{ !cancelled() && steps.requirements.outputs.drift == 'true' }}
+      shell: bash
+      run: |
+        regenerate='cd backend && uv export --frozen --format requirements-txt --no-dev --no-hashes --output-file requirements.txt'
+        echo "::error file=backend/requirements.txt::requirements.txt does not match uv.lock. Regenerate it, then commit and push: $regenerate"
+        {
+          echo "### backend/requirements.txt does not match uv.lock"
+          echo ""
+          echo "Regenerate the deployment export, then commit and push it:"
+          echo ""
+          echo '```bash'
+          echo "$regenerate"
+          echo '```'
+          echo ""
+          echo '```diff'
+          cat /tmp/backend-requirements.diff
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+        exit 1
+
   frontend-tests:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
@@ -81,7 +124,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Node.js
-      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '24'
         cache: 'npm'
@@ -178,11 +221,11 @@ jobs:
     # with "not found").
     - name: Install Syft
       id: syft
-      uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+      uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
     - name: Install Grype
       id: grype
-      uses: anchore/scan-action/download-grype@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+      uses: anchore/scan-action/download-grype@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
 
     - name: Add syft + grype to PATH
       run: |

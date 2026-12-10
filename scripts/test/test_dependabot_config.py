@@ -8,8 +8,13 @@ opens export-only pull requests that can never pass the lockfile check.
 React refuses to render unless ``react`` and ``react-dom`` are the exact same
 version, so the ``/ui`` npm entry must propose them, and their type packages,
 as one grouped update instead of separate pull requests that each fail.
+
+Every ``github/codeql-action`` step in a workflow must run the same release, but
+Dependabot treats each subpath (``init``, ``analyze``) as its own dependency, so
+the GitHub Actions entry must group them; a lone subpath bump fails CodeQL.
 """
 
+import fnmatch
 from pathlib import Path
 import unittest
 
@@ -79,6 +84,29 @@ class DependabotConfigTests(unittest.TestCase):
         react_groups = [name for name, patterns in groups.items() if REACT_PACKAGES & set(patterns)]
         self.assertEqual(1, len(react_groups), f"React packages must share one group, got {groups}")
         self.assertEqual(REACT_PACKAGES, set(groups[react_groups[0]]))
+
+    def test_github_actions_entry_groups_every_codeql_action_subpath(self) -> None:
+        entries = _update_entries(DEPENDABOT.read_text(encoding="utf-8"))
+        actions = [e for e in entries if e.startswith('  - package-ecosystem: "github-actions"')]
+        self.assertEqual(1, len(actions), "expected exactly one github-actions Dependabot entry")
+        groups = _group_patterns(actions[0])
+        subpaths = set()
+        for workflow in (PROJECT_ROOT / ".github" / "workflows").glob("*.y*ml"):
+            for line in workflow.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip().removeprefix("- ")
+                if stripped.startswith("uses: github/codeql-action/"):
+                    subpaths.add(stripped.split("uses: ", 1)[1].split("@", 1)[0])
+        self.assertTrue({"github/codeql-action/init", "github/codeql-action/analyze"} <= subpaths, subpaths)
+        covering = {
+            name
+            for name, patterns in groups.items()
+            for subpath in subpaths
+            if any(fnmatch.fnmatchcase(subpath, pattern) for pattern in patterns)
+        }
+        self.assertEqual(1, len(covering), f"every CodeQL action subpath must share one group, got {groups}")
+        for subpath in subpaths:
+            with self.subTest(subpath=subpath):
+                self.assertTrue(any(fnmatch.fnmatchcase(subpath, p) for p in groups[next(iter(covering))]))
 
 
 if __name__ == "__main__":

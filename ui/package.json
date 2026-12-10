@@ -28,7 +28,7 @@
     "@aws-sdk/client-sts": "^3.1127.0",
     "@cloudscape-design/chat-components": "1.0.178",
     "@cloudscape-design/component-toolkit": "1.0.0-beta.189",
-    "@cloudscape-design/components": "3.0.1396",
+    "@cloudscape-design/components": "3.0.1433",
     "@cloudscape-design/design-tokens": "3.0.114",
     "@cloudscape-design/global-styles": "1.0.71",
     "@copilotkit/react-core": "1.10.6",
@@ -50,7 +50,7 @@
     "@testing-library/user-event": "^14.6.8",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.5.0",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/react-syntax-highlighter": "^15.5.13",
     "babel-jest": "^30.4.1",
@@ -70,9 +70,10 @@
     "postcss": "^8.5.18",
     "js-yaml": "^4.3.2",
     "uuid": "^11.1.1",
-    "minimatch@>=7.0.0 <11.0.1": "^11.0.5",
+    "minimatch@>=7.0.0 <11.0.10": "^11.0.12",
+    "glob@>=13.0.5 <14.0.6": "^14.0.8",
     "test-exclude": {
-      "glob": "^13.0.7"
+      "glob": "^14.0.8"
     },
     "katex": "^0.18.2",
     "zod": "^4.6.6"

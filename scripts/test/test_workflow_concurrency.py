@@ -1,8 +1,10 @@
 """Contract for workflow concurrency groups (#790).
 
 Superseded pull request runs of test.yml and codeql.yml are cancelled, but a
-push to main, a scheduled scan or a workflow_dispatch run is never cancelled in
-progress, and the release workflow is never cancelled at all.
+push to main, a scheduled scan, a workflow_dispatch run or a merge-queue run is
+never cancelled in progress, and the release workflow is never cancelled at all.
+Both workflows also run for the merge queue, whose required checks must report
+on each queued merge group.
 
 Standard library only: these tests run before any dependency is installed.
 """
@@ -15,7 +17,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parents[2]
 WORKFLOWS_DIR = PROJECT_ROOT / ".github" / "workflows"
 CANCELLABLE_WORKFLOWS = ("test.yml", "codeql.yml")
-NON_PR_EVENTS = ("push", "schedule", "workflow_dispatch")
+NON_PR_EVENTS = ("push", "schedule", "workflow_dispatch", "merge_group")
+MERGE_QUEUE_REF = "refs/heads/gh-readonly-queue/main/pr-{number}-{sha}"
 EXPRESSION = re.compile(r"\$\{\{\s*([^}]*?)\s*\}\}")
 
 
@@ -120,6 +123,23 @@ class WorkflowConcurrencyTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(first, again)
                 self.assertNotEqual(first, other)
+
+    def test_required_check_workflows_run_for_the_merge_queue(self):
+        for name in CANCELLABLE_WORKFLOWS:
+            lines = (WORKFLOWS_DIR / name).read_text(encoding="utf-8").splitlines()
+            with self.subTest(workflow=name):
+                self.assertIn("  merge_group:", lines, f"{name} must trigger on merge_group")
+                start = lines.index("  merge_group:")
+                self.assertEqual(lines[start + 1].strip(), "types: [checks_requested]", name)
+
+    def test_queued_merge_groups_never_share_a_group(self):
+        for name, block in self.blocks():
+            first = render(block["group"], context("merge_group", MERGE_QUEUE_REF.format(number=7, sha="a" * 40)))
+            second = render(block["group"], context("merge_group", MERGE_QUEUE_REF.format(number=8, sha="b" * 40)))
+            push = render(block["group"], context("push"))
+            with self.subTest(workflow=name):
+                self.assertNotEqual(first, second)
+                self.assertNotIn(push, (first, second))
 
     def test_release_workflow_is_never_cancelled(self):
         block = concurrency_block(WORKFLOWS_DIR / "release.yml")

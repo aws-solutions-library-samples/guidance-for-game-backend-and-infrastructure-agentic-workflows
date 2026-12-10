@@ -15,7 +15,13 @@ pytestmark = pytest.mark.unit
 sys.path.append(os.path.join(os.path.dirname(__file__), "..", "src"))
 
 # Local modules
-from utils.mcp_client_factory import _build_startup_code, _resolve_mcp_command, clear_mcp_cache, create_mcp_client
+from utils.mcp_client_factory import (
+    _build_startup_code,
+    _resolve_mcp_command,
+    _scrubber_bootstrap,
+    clear_mcp_cache,
+    create_mcp_client,
+)
 
 
 class TestMCPClientFactoryBehavior:
@@ -314,9 +320,9 @@ class TestBuildStartupCode:
         ],
     )
     def test_startup_is_plain_import_for_plain_servers(self, server_name, module):
-        """aws-api / eks get a plain import (their FS needs are handled via env)."""
+        """aws-api / eks get the scrubber bootstrap, then a plain import (their FS needs are handled via env)."""
         code = _build_startup_code(server_name, module, "main")
-        assert code == f"from {module} import main; main()"
+        assert code == _scrubber_bootstrap() + f"from {module} import main; main()"
         assert ".ccapi_schemas" not in code
 
     def test_billing_server_gets_db_path_patch(self):
@@ -351,16 +357,31 @@ class TestBuildStartupCode:
 class TestResolveMcpCommand:
     """Test _resolve_mcp_command resolution tiers."""
 
-    @patch("utils.mcp_client_factory.shutil.which", return_value="/usr/bin/awslabs.eks-mcp-server")
-    def test_tier1_console_script_on_path(self, mock_which):
-        """When console script is on PATH, return it directly (no -c wrapper)."""
-        cmd = _resolve_mcp_command("eks-mcp-server")
-        assert cmd == ["awslabs.eks-mcp-server"]
-        mock_which.assert_called_once_with("awslabs.eks-mcp-server")
+    def test_console_script_on_path_is_never_run_directly(self):
+        """With no entry point, the naming-convention fallback still runs through the scrubber bootstrap (#578)."""
+        with (
+            patch("shutil.which", return_value="/usr/bin/awslabs.eks-mcp-server"),
+            patch("utils.mcp_client_factory.importlib.metadata.entry_points", return_value=[]),
+        ):
+            cmd = _resolve_mcp_command("eks-mcp-server")
+        assert cmd[:2] == [sys.executable, "-c"]
+        assert cmd[2].startswith(_scrubber_bootstrap())
 
-    @patch("utils.mcp_client_factory.shutil.which", return_value=None)
-    def test_tier2_entry_point_resolution(self, mock_which):
-        """When console script is not on PATH, resolve via importlib.metadata."""
+    def test_entry_point_runs_through_the_scrubber_bootstrap(self):
+        """An entry point is run through the startup code so the scrubber bootstrap runs (#578)."""
+        mock_ep = Mock()
+        mock_ep.name = "awslabs.aws-api-mcp-server"
+        mock_ep.value = "awslabs.aws_api_mcp_server.server:main"
+        mock_ep.group = "console_scripts"
+
+        with patch("utils.mcp_client_factory.importlib.metadata.entry_points", return_value=[mock_ep]):
+            cmd = _resolve_mcp_command("aws-api-mcp-server")
+
+        assert cmd[:2] == [sys.executable, "-c"]
+        assert cmd[2].startswith(_scrubber_bootstrap())
+
+    def test_tier2_entry_point_resolution(self):
+        """Resolve via importlib.metadata."""
         mock_ep = Mock()
         mock_ep.name = "awslabs.aws-api-mcp-server"
         mock_ep.value = "awslabs.aws_api_mcp_server.server:main"
@@ -371,10 +392,9 @@ class TestResolveMcpCommand:
 
         assert cmd[0] == sys.executable
         assert cmd[1] == "-c"
-        assert cmd[2] == "from awslabs.aws_api_mcp_server.server import main; main()"
+        assert cmd[2] == _scrubber_bootstrap() + "from awslabs.aws_api_mcp_server.server import main; main()"
 
-    @patch("utils.mcp_client_factory.shutil.which", return_value=None)
-    def test_tier3_naming_convention_fallback(self, mock_which):
+    def test_tier3_naming_convention_fallback(self):
         """When entry points fail, derive module path from naming convention."""
         with patch(
             "utils.mcp_client_factory.importlib.metadata.entry_points",
@@ -388,8 +408,7 @@ class TestResolveMcpCommand:
         # No server carries an import-time schema patch anymore
         assert ".ccapi_schemas" not in cmd[2]
 
-    @patch("utils.mcp_client_factory.shutil.which", return_value=None)
-    def test_tier3_aws_api_naming_convention(self, mock_which):
+    def test_tier3_aws_api_naming_convention(self):
         """aws-api naming-convention fallback resolves to the plain import."""
         with patch(
             "utils.mcp_client_factory.importlib.metadata.entry_points",
@@ -397,11 +416,10 @@ class TestResolveMcpCommand:
         ):
             cmd = _resolve_mcp_command("aws-api-mcp-server")
 
-        assert cmd[2] == "from awslabs.aws_api_mcp_server.server import main; main()"
+        assert cmd[2] == _scrubber_bootstrap() + "from awslabs.aws_api_mcp_server.server import main; main()"
         assert ".ccapi_schemas" not in cmd[2]
 
-    @patch("utils.mcp_client_factory.shutil.which", return_value=None)
-    def test_entry_point_not_found_falls_to_tier3(self, mock_which):
+    def test_entry_point_not_found_falls_to_tier3(self):
         """When entry point exists but doesn't match, falls to tier 3."""
         mock_ep = Mock()
         mock_ep.name = "awslabs.other-mcp-server"

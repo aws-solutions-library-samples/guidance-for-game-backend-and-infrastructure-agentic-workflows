@@ -143,3 +143,11 @@ updates:
     commit-message:
       prefix: "chore(ci)"
       include: "scope"
+    # Every github/codeql-action step in a workflow must run the same release,
+    # but Dependabot treats each subpath (init, analyze) as its own dependency.
+    # Separate bumps fail CodeQL with "Loaded a configuration file for version
+    # X, but running version Y" (#800, #802), so bump them together.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
