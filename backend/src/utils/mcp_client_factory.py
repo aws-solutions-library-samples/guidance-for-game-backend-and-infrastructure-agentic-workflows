@@ -16,10 +16,13 @@ Performance Optimization:
 # Standard library
 import importlib.metadata
 import os
+import shutil
+import subprocess
 import sys
+import sysconfig
 import threading
 import time
-from typing import Dict, List, Optional, TextIO
+from typing import Dict, List, Optional, TextIO, Tuple
 
 # Third-party packages
 from mcp import StdioServerParameters, stdio_client
@@ -73,6 +76,147 @@ def _errlog_for(server_name: str) -> Optional[TextIO]:
     if server_name in _EKS_LOG_SUPPRESSED_SERVERS:
         return _devnull_errlog_sink()
     return None
+
+
+# MCP servers run as subprocesses of this interpreter. On the AgentCore Python
+# runtime, ``sys.executable`` can be a binary that cannot start on its own: the
+# runtime launches it with a private shared-library search path (for its
+# ``libpython`` and libraries such as ``libffi``), but that path is not in the
+# environment the process passes on. A child started from ``sys.executable``
+# then fails with "error while loading shared libraries: libpython3.13.so.1.0",
+# or later with "ImportError: libffi.so.6", and every stdio MCP server exits
+# before it answers ``initialize``. ``_subprocess_interpreter`` probes the
+# candidate launch paths once per process and uses the first one that starts the
+# same Python and can load the extension modules that need shared libraries.
+_INTERPRETER_PROBE_TIMEOUT_SECONDS = 10
+# ctypes needs libffi and ssl needs the TLS library, so a launch path that only
+# finds libpython fails this probe instead of failing later inside a server.
+_INTERPRETER_PROBE_CODE = "import sys, ctypes, ssl; print(sys.base_prefix); print('%d.%d' % sys.version_info[:2])"
+# Directories the dynamic loader searches by default; they never need adding.
+_DEFAULT_LIBRARY_DIRS = frozenset({"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"})
+_subprocess_interpreter_choice: Optional[Tuple[str, Dict[str, str]]] = None
+_subprocess_interpreter_lock = threading.Lock()
+
+
+def _libpython_dirs() -> List[str]:
+    """Directories that hold this interpreter's shared ``libpython``, if it uses one."""
+    soname = sysconfig.get_config_var("INSTSONAME")
+    if not sysconfig.get_config_var("Py_ENABLE_SHARED") or not isinstance(soname, str) or not soname:
+        return []
+    candidates = [
+        sysconfig.get_config_var("LIBDIR"),
+        os.path.join(sys.base_prefix, "lib"),
+        os.path.join(sys.base_exec_prefix, "lib"),
+    ]
+    found: List[str] = []
+    for directory in candidates:
+        if isinstance(directory, str) and directory not in found and os.path.isfile(os.path.join(directory, soname)):
+            found.append(directory)
+    return found
+
+
+def _loaded_library_dirs(maps_path: str = "/proc/self/maps") -> List[str]:
+    """Directories of the shared libraries (``lib*.so*``) this process has loaded.
+
+    Read from ``/proc/self/maps`` on Linux; empty elsewhere. These are the
+    directories the runtime's private search path resolved, so a child given
+    them on ``LD_LIBRARY_PATH`` can load the same libraries.
+    """
+    found: List[str] = []
+    try:
+        with open(maps_path, encoding="utf-8", errors="replace") as maps:
+            for line in maps:
+                fields = line.split(None, 5)
+                if len(fields) < 6:
+                    continue
+                path = fields[5].strip()
+                name = os.path.basename(path)
+                if not path.startswith("/") or not name.startswith("lib") or ".so" not in name:
+                    continue
+                directory = os.path.dirname(path)
+                if directory not in found and directory not in _DEFAULT_LIBRARY_DIRS:
+                    found.append(directory)
+    except OSError:
+        return []
+    return found
+
+
+def _library_search_dirs() -> List[str]:
+    """``libpython``'s directory first, then the other loaded-library directories."""
+    ordered: List[str] = []
+    for directory in _libpython_dirs() + _loaded_library_dirs():
+        if directory not in ordered:
+            ordered.append(directory)
+    return ordered
+
+
+def _interpreter_candidates() -> List[Tuple[str, str, Dict[str, str]]]:
+    """Return ``(strategy, executable, extra_env)`` launch candidates, most direct first."""
+    executable = sys.executable
+    candidates: List[Tuple[str, str, Dict[str, str]]] = [("sys.executable", executable, {})]
+    # A launcher next to a ``real`` directory (``bin/python3.13`` for ``bin/real/python3.13``).
+    parent = os.path.dirname(executable)
+    if os.path.basename(parent) == "real":
+        sibling = os.path.join(os.path.dirname(parent), os.path.basename(executable))
+        if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
+            candidates.append(("launcher", sibling, {}))
+    library_dirs = _library_search_dirs()
+    if library_dirs:
+        existing = os.environ.get("LD_LIBRARY_PATH", "")
+        library_path = os.pathsep.join(library_dirs + ([existing] if existing else []))
+        candidates.append(("sys.executable+LD_LIBRARY_PATH", executable, {"LD_LIBRARY_PATH": library_path}))
+    for name in (f"python{sys.version_info[0]}.{sys.version_info[1]}", f"python{sys.version_info[0]}"):
+        found = shutil.which(name)
+        if found:
+            candidates.append((f"PATH {name}", found, {}))
+    return candidates
+
+
+def _starts_this_python(executable: str, extra_env: Dict[str, str]) -> bool:
+    """Whether ``executable`` (with ``extra_env``) starts the same Python as this process."""
+    try:
+        result = subprocess.run(
+            [executable, "-I", "-S", "-c", _INTERPRETER_PROBE_CODE],
+            env={**os.environ, **extra_env},
+            capture_output=True,
+            text=True,
+            timeout=_INTERPRETER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    expected = [sys.base_prefix, "%d.%d" % sys.version_info[:2]]
+    return result.returncode == 0 and result.stdout.split() == expected
+
+
+def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
+    """Return the interpreter and extra environment for MCP server subprocesses.
+
+    Probes the candidates from ``_interpreter_candidates`` once per process and
+    caches the first that starts the same Python (same ``sys.base_prefix`` and
+    version, so the subprocess sees the same packages) and imports ``ctypes`` and
+    ``ssl``. If none does, it falls
+    back to ``sys.executable`` and logs the failure, so a server that cannot start
+    still reports through the normal MCP fallback path.
+    """
+    global _subprocess_interpreter_choice
+    with _subprocess_interpreter_lock:
+        if _subprocess_interpreter_choice is not None:
+            return _subprocess_interpreter_choice
+        tried: List[str] = []
+        for strategy, executable, extra_env in _interpreter_candidates():
+            tried.append(strategy)
+            if _starts_this_python(executable, extra_env):
+                if strategy != "sys.executable":
+                    detail = f" {extra_env['LD_LIBRARY_PATH']}" if "LD_LIBRARY_PATH" in extra_env else ""
+                    logger.info(
+                        f"MCP subprocess interpreter: using {strategy}{detail} (sys.executable cannot start alone)"
+                    )
+                _subprocess_interpreter_choice = (executable, extra_env)
+                return _subprocess_interpreter_choice
+        logger.warning(f"MCP subprocess interpreter: no candidate started this Python (tried: {', '.join(tried)})")
+        _subprocess_interpreter_choice = (sys.executable, {})
+        return _subprocess_interpreter_choice
 
 
 # Module-level MCP client cache for performance
@@ -211,7 +355,7 @@ def _resolve_mcp_command(server_name: str) -> List[str]:
             if ep.name == executable_name:
                 module, func = ep.value.rsplit(":", 1)
                 logger.debug(f"📍 {server_name}: using entry point {module}:{func}")
-                return [sys.executable, "-c", _build_startup_code(server_name, module, func)]
+                return [_subprocess_interpreter()[0], "-c", _build_startup_code(server_name, module, func)]
     except Exception as e:
         logger.debug(f"📍 {server_name}: entry point lookup failed: {e}")
 
@@ -219,7 +363,7 @@ def _resolve_mcp_command(server_name: str) -> List[str]:
     # e.g., aws-api-mcp-server -> awslabs.aws_api_mcp_server.server:main
     module_name = f"awslabs.{server_name.replace('-', '_')}.server"
     logger.debug(f"📍 {server_name}: using naming convention {module_name}:main")
-    return [sys.executable, "-c", _build_startup_code(server_name, module_name, "main")]
+    return [_subprocess_interpreter()[0], "-c", _build_startup_code(server_name, module_name, "main")]
 
 
 def create_mcp_client(server_name: str, use_cache: bool = True) -> Optional[MCPClient]:
@@ -255,6 +399,11 @@ def create_mcp_client(server_name: str, use_cache: bool = True) -> Optional[MCPC
 
             # Build environment - inherit parent env for IAM role credentials
             env = dict(os.environ)
+            # The interpreter's extra environment (for example the libpython
+            # directory on the AgentCore runtime) must reach the wrapper and,
+            # through it, the server it starts.
+            interpreter, interpreter_env = _subprocess_interpreter()
+            env.update(interpreter_env)
             env["AWS_REGION"] = AWS_REGION
             env["AWS_DEFAULT_REGION"] = AWS_REGION
 
@@ -351,12 +500,10 @@ def create_mcp_client(server_name: str, use_cache: bool = True) -> Optional[MCPC
                 errlog = _errlog_for(server_name)
                 if errlog is not None:
                     return stdio_client(
-                        StdioServerParameters(command=sys.executable, args=[wrapper_path] + mcp_cmd, env=env),
+                        StdioServerParameters(command=interpreter, args=[wrapper_path] + mcp_cmd, env=env),
                         errlog=errlog,
                     )
-                return stdio_client(
-                    StdioServerParameters(command=sys.executable, args=[wrapper_path] + mcp_cmd, env=env)
-                )
+                return stdio_client(StdioServerParameters(command=interpreter, args=[wrapper_path] + mcp_cmd, env=env))
 
             client = MCPClient(_transport)
 
