@@ -46,7 +46,7 @@ This document provides a comprehensive overview of major dependencies, their ver
 
 | Package | Version | Purpose | License | Security Notes |
 |---------|---------|---------|---------|----------------|
-| aws-opentelemetry-distro | >=0.14.0 | AWS OTEL distribution | Apache-2.0 | AWS managed |
+| aws-opentelemetry-distro | >=0.24.0 | AWS OTEL distribution | Apache-2.0 | AWS managed |
 | opentelemetry-instrumentation | >=0.54b0 | OTEL instrumentation | Apache-2.0 | - |
 | loguru | >=0.7.3 | Structured logging | MIT | - |
 
