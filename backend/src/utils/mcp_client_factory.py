@@ -106,9 +106,14 @@ _INTERPRETER_PROBE_CODE = (
 # exercises the startup path it is there to validate.
 _INTERPRETER_PROBE_ARGS = ("-I", "-c", _INTERPRETER_PROBE_CODE)
 # A failed candidate's own output is the only evidence of why it failed, so a
-# bounded single-line excerpt of it goes to the debug log. The excerpt is the
-# child's output only, never the environment it was given, so a private search
-# path or a credential in that environment cannot reach the logs through it.
+# bounded single-line excerpt of it goes to the debug line and, when every
+# candidate fails, to the warning as well: the hosted runtime logs at INFO
+# (``settings.LOG_LEVEL`` defaults to it and the deploy scripts leave it there),
+# so a reason only at debug never reaches its logs. That warning is emitted once
+# per process and holds at most five reasons, one per candidate. The excerpt is
+# the child's output only, never the environment it was given, so a private
+# search path or a credential in that environment cannot reach the logs
+# through it.
 _PROBE_OUTPUT_EXCERPT_CHARS = 500
 # Directories the dynamic loader searches by default; they never need adding.
 _DEFAULT_LIBRARY_DIRS = frozenset({"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"})
@@ -234,9 +239,10 @@ def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
     caches the first that starts the same Python (same ``sys.base_prefix``,
     ``sys.prefix`` and version, so the subprocess sees the same packages) and
     imports ``ctypes`` and ``ssl``. Each candidate that fails logs why at debug,
-    so the warning below can be diagnosed from the logs alone. If none starts
-    this Python, it falls back to ``sys.executable`` and logs the failure, so a
-    server that cannot start still reports through the normal MCP fallback path.
+    and when none starts this Python the warning below carries every candidate's
+    reason, so it can be diagnosed from the hosted logs alone. It then falls back
+    to ``sys.executable``, so a server that cannot start still reports through
+    the normal MCP fallback path.
     """
     global _subprocess_interpreter_choice
     with _subprocess_interpreter_lock:
@@ -244,10 +250,10 @@ def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
             return _subprocess_interpreter_choice
         tried: List[str] = []
         for strategy, executable, extra_env in _interpreter_candidates():
-            tried.append(strategy)
             started, reason = _starts_this_python(executable, extra_env)
             if not started:
                 logger.debug(f"MCP subprocess interpreter: {strategy} ({executable}) failed the probe: {reason}")
+                tried.append(f"{strategy} ({reason})" if reason else strategy)
                 continue
             if strategy != "sys.executable":
                 detail = f" {extra_env['LD_LIBRARY_PATH']}" if "LD_LIBRARY_PATH" in extra_env else ""

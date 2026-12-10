@@ -181,16 +181,55 @@ class TestInterpreterChoice:
         assert LOADER_ERROR in failures[0] and "exit 127" in failures[0]  # from stderr
         assert "/some/other/prefix" in failures[1] and "exit 0" in failures[1]  # clean exit: from stdout
 
-    def test_no_working_candidate_falls_back_and_warns(self, tmp_path, monkeypatch):
-        fake = _never_starts(tmp_path)
+    def test_no_working_candidate_falls_back_and_warns_with_every_reason(self, tmp_path, monkeypatch):
+        # The hosted runtime logs at INFO, so a reason that only reaches the
+        # debug lines is absent from its logs: this one warning carries them all.
+        fake = _never_starts(tmp_path)  # exit 127: libpython is missing
+        _write_script(
+            tmp_path / "runtime" / "bin" / "python3.13",
+            'echo "ImportError: libffi.so.6: cannot open shared object file" >&2\nexit 1\n',
+        )
+        scripts = tmp_path / "scripts"
+        _answers_probe(scripts / "python3.13", "/some/other/prefix")  # exit 0: another Python
         monkeypatch.setattr(sys, "executable", fake)
         monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
-        _scripts_dir(monkeypatch, tmp_path / "no-scripts")
+        _scripts_dir(monkeypatch, scripts)
         warnings = []
         monkeypatch.setattr(factory.logger, "warning", lambda message: warnings.append(message))
 
         assert factory._subprocess_interpreter() == (fake, {})
-        assert warnings and "no candidate started this Python" in warnings[0]
+
+        assert len(warnings) == 1
+        assert "no candidate started this Python" in warnings[0]
+        assert "sys.executable (exit 127: " in warnings[0] and LOADER_ERROR in warnings[0]
+        assert "launcher (exit 1: ImportError: libffi.so.6: cannot open shared object file)" in warnings[0]
+        version = f"{sys.version_info[0]}.{sys.version_info[1]}"
+        assert f"scripts python3.13 (exit 0: /some/other/prefix /some/other/prefix {version})" in warnings[0]
+
+    def test_the_no_candidate_warning_stays_bounded(self, tmp_path, monkeypatch):
+        # Its reasons are the candidates' own output, so its size has to come
+        # from the caps and the candidate count, not from how much they print.
+        noise = "filler " * 2000
+        fake = _write_script(tmp_path / "runtime" / "bin" / "real" / "python3.13", f'echo "{noise}" >&2\nexit 127\n')
+        _write_script(tmp_path / "runtime" / "bin" / "python3.13", f'echo "{noise}" >&2\nexit 1\n')
+        scripts = tmp_path / "scripts"
+        for name in ("python3.13", "python3"):
+            _write_script(scripts / name, f'echo "{noise}" >&2\nexit 2\n')
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [str(tmp_path / "runtime" / "lib")])
+        _scripts_dir(monkeypatch, scripts)
+        warnings = []
+        monkeypatch.setattr(factory.logger, "warning", lambda message: warnings.append(message))
+
+        assert factory._subprocess_interpreter() == (fake, {})
+
+        assert len(warnings) == 1 and "\n" not in warnings[0]
+        for strategy in ("sys.executable", "launcher", "sys.executable+LD_LIBRARY_PATH", "scripts python3.13"):
+            assert f"{strategy} (exit " in warnings[0]
+        assert "scripts python3 (exit " in warnings[0]
+        # The two caps the bound rests on: five candidates, one excerpt each.
+        assert len(factory._interpreter_candidates()) == 5
+        assert len(warnings[0]) <= 5 * (factory._PROBE_OUTPUT_EXCERPT_CHARS + 64) + 128
 
     def test_choice_is_probed_once_per_process(self, monkeypatch):
         calls = []
