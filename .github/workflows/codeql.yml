@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Merge queue: run the checks for each queued merge group. Required checks
+  # must report on the queue's temporary branch, or queued PRs never merge.
+  merge_group:
+    types: [checks_requested]
   schedule:
     # Weekly scan on Sundays at 00:00 UTC
     - cron: '0 0 * * 0'

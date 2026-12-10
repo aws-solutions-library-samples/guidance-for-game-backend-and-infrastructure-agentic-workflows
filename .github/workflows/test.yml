@@ -5,6 +5,10 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Merge queue: run the checks for each queued merge group. Required checks
+  # must report on the queue's temporary branch, or queued PRs never merge.
+  merge_group:
+    types: [checks_requested]
   # Scheduled vulnerability scan of main: grype's advisory DB updates daily, so
   # a new GHSA against deps already in our lockfiles can start failing PRs at
   # any time (e.g. GHSA-29w2-fq35-v728 / #247). The cron catches that within a
