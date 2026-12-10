@@ -50,6 +50,11 @@ describe('authenticated live-chat response contract', () => {
     "I can't pull utilization for container fleets because access was denied.",
     "I can't pull utilization for container fleets: the request timed out.",
     'Fleet gl-demo is ACTIVE. I cannot report utilization for container fleets. Internal server error',
+    // Other VISIBLE_RUNTIME_ERROR signals inside an otherwise exempt sentence.
+    "I can't pull utilization metrics for container fleets because I don't have access.",
+    "I can't report capacity for container fleets: no live data.",
+    "I can't list utilization for container fleets, the tool returned nothing and I did not retrieve it.",
+    'I cannot query capacity for container fleets (identity verification issue).',
   ])('still rejects a failure next to or inside a container-fleet disclosure: %s', (reply) => {
     expect(() => assertHealthySpecialistReply(reply, ['fleet'], 'GameLift')).toThrow(/GameLift/);
   });

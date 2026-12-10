@@ -17,9 +17,14 @@ const KNOWN_LIMITATIONS: RegExp[][] = [
 const HARD_FAILURE =
   /denied|not authori[sz]ed|unauthori[sz]ed|timed? out|timeout|throttl|unavailable|error|exception|traceback|failed|something went wrong|\b50[0-9]\b/i;
 
+// The only wording a limitation may remove before VISIBLE_RUNTIME_ERROR is checked
+// again, so any other runtime-error signal in the same sentence still fails it.
+const LIMITATION_WORDING = /\b(?:can['’]t|cannot|can not|only support)\b/gi;
+
 function isKnownLimitation(sentence: string): boolean {
   return (
     !HARD_FAILURE.test(sentence) &&
+    !VISIBLE_RUNTIME_ERROR.test(sentence.replace(LIMITATION_WORDING, ' ')) &&
     KNOWN_LIMITATIONS.some((patterns) => patterns.every((pattern) => pattern.test(sentence)))
   );
 }
