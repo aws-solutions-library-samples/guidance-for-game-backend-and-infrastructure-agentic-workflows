@@ -32,7 +32,7 @@ def test_orchestrator_adds_no_cost_commentary_to_operational_answers():
 
 @pytest.mark.parametrize(
     ("prompt", "version"),
-    [(GAMELIFT_PROMPT, "2.3.0"), (EKS_PROMPT, "2.2.0"), (ORCHESTRATOR_PROMPT, "2.2.0")],
+    [(GAMELIFT_PROMPT, "2.3.0"), (EKS_PROMPT, "2.2.0"), (ORCHESTRATOR_PROMPT, "2.3.0")],
     ids=lambda value: getattr(value, "name", value),
 )
 def test_prompt_versions_record_the_directive(prompt, version):

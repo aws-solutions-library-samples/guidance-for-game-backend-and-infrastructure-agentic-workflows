@@ -387,6 +387,12 @@ def _is_likely_name(text: str) -> bool:
     return first_word not in _NON_NAME_WORDS
 
 
+# Longest value any extraction pattern may capture into a stored fact (#624).
+# The patterns fix each fact's shape but not its length, and retrieved memory
+# reaches the model outside the input Guardrail on every later turn, so a fact
+# whose captured value is longer than this is skipped, never truncated.
+MAX_FACT_VALUE_LENGTH = 64
+
 # Pre-compiled regex patterns for performance.
 # The optional second word (for real surnames like "John Smith") must NOT be a
 # common sentence connector, or "my name is Zephyr and I run X" would capture
@@ -556,6 +562,11 @@ def _fact_carries_anonymized_value(match: "re.Match[str]", memory_content: str, 
     return False
 
 
+def _fact_has_over_long_value(match: "re.Match[str]") -> bool:
+    """Return True if any captured value is longer than ``MAX_FACT_VALUE_LENGTH``."""
+    return any(len(value) > MAX_FACT_VALUE_LENGTH for value in match.groups() if value is not None)
+
+
 def _format_game_type(match, label) -> str:
     """Format game type extraction."""
     return f"Game type: {match.group(1).upper()}"
@@ -621,6 +632,7 @@ def extract_and_save_user_info(actor_id: str, user_message: str, ai_response: st
     extracted_any = False
     saved_count = 0
     skipped_count = 0
+    over_long_count = 0
     sensitive_spans = _anonymized_value_spans(user_message)
 
     # Extract name (keep natural sentence format for consistency)
@@ -631,6 +643,9 @@ def extract_and_save_user_info(actor_id: str, user_message: str, ai_response: st
             # Validate that extracted text is likely a real name
             if not _is_likely_name(name):
                 logger.debug("ℹ️ Skipping false-positive name match")
+                continue
+            if _fact_has_over_long_value(match):
+                over_long_count += 1
                 continue
             memory_content = f"User's name is {name}"
             if _fact_carries_anonymized_value(match, memory_content, sensitive_spans):
@@ -658,6 +673,9 @@ def extract_and_save_user_info(actor_id: str, user_message: str, ai_response: st
         for pattern, label in patterns:
             match = pattern.search(user_message)
             if match:
+                if _fact_has_over_long_value(match):
+                    over_long_count += 1
+                    continue
                 memory_content = formatter(match, label)
                 if memory_content and _fact_carries_anonymized_value(match, memory_content, sensitive_spans):
                     skipped_count += 1
@@ -673,6 +691,12 @@ def extract_and_save_user_info(actor_id: str, user_message: str, ai_response: st
     if skipped_count:
         # Count only: the skipped facts are exactly the values that must stay out of logs.
         logger.info(f"🛡️ Skipped {skipped_count} memory fact(s) shaped like a Guardrail-anonymized value")
+
+    if over_long_count:
+        # Count only, as above: an over-long value may carry instruction-like text.
+        logger.info(
+            f"🛡️ Skipped {over_long_count} memory fact(s) over the {MAX_FACT_VALUE_LENGTH}-character value limit"
+        )
 
     if extracted_any:
         logger.info(f"📝 Extracted and saved-or-already-present {saved_count} user info fact(s)")
