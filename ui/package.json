@@ -28,7 +28,7 @@
     "@aws-sdk/client-sts": "^3.1127.0",
     "@cloudscape-design/chat-components": "1.0.178",
     "@cloudscape-design/component-toolkit": "1.0.0-beta.189",
-    "@cloudscape-design/components": "3.0.1396",
+    "@cloudscape-design/components": "3.0.1433",
     "@cloudscape-design/design-tokens": "3.0.114",
     "@cloudscape-design/global-styles": "1.0.71",
     "@copilotkit/react-core": "1.10.6",
