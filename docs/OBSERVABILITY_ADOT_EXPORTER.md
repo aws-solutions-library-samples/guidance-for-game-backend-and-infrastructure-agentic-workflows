@@ -268,13 +268,20 @@ attribute: startup spans and the inbound server span of each instance's first
 request. The attribute holds no content, and the processor does not change the
 trace-content redaction described in [`SECURITY.md`](../SECURITY.md).
 
-**Trace and span IDs.** The distro's X-Ray ID generator, like the SDK default,
-draws from Python's `random` module, whose state is part of the snapshot, so
-restored instances would generate the same ID sequence. At import the entrypoint
-makes the tracer provider's generator draw every trace and span ID from
-operating-system entropy instead (X-Ray trace IDs keep their epoch-seconds
-prefix), and the first invocation also reseeds the `random` module for other
-users such as retry jitter.
+**Trace and span IDs.** Inside AgentCore Runtime
+(`AWS_EXECUTION_ENV=AWS_BedrockAgentCore_Runtime`), `aws-opentelemetry-distro`
+0.24.0 and later default `OTEL_PYTHON_ID_GENERATOR` to its own `snapshot_safe`
+generator, which already reads every trace and span ID from operating-system
+entropy. The entrypoint recognizes that generator and leaves it unchanged, so
+hosted trace IDs are random W3C IDs **without** the X-Ray epoch-seconds prefix.
+
+Everywhere else, for example local development, the distro selects its X-Ray ID
+generator, which, like the SDK default, draws from Python's `random` module. That
+state is part of a V2 snapshot, so restored instances would generate the same ID
+sequence. At import the entrypoint makes that generator draw every trace and span
+ID from operating-system entropy instead; X-Ray trace IDs keep their
+epoch-seconds prefix. In both cases the first invocation also reseeds the
+`random` module for other users such as retry jitter.
 
 **Not covered.** OpenTelemetry log records and metrics keep the shared resource
 attributes and carry no instance attribute; log records correlate to spans

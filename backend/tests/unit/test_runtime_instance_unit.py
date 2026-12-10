@@ -306,6 +306,24 @@ def test_hardened_random_ids_do_not_depend_on_the_snapshot_state(monkeypatch):
     assert all(value != 0 for value in first + second)
 
 
+def test_the_distros_snapshot_safe_generator_is_reported_safe_and_left_unchanged(monkeypatch):
+    # Third-party packages
+    from amazon.opentelemetry.distro.snapshot_safe_id_generator import SnapshotSafeIdGenerator
+
+    generator = SnapshotSafeIdGenerator()
+    provider = _provider_with(monkeypatch, generator)
+    assert runtime_instance.harden_trace_id_generator() is True
+    assert "generate_trace_id" not in vars(generator)
+    assert "generate_span_id" not in vars(generator)
+    snapshot = random.getstate()
+
+    first = _ids_from(provider.id_generator, snapshot)
+    second = _ids_from(provider.id_generator, snapshot)
+
+    assert first != second
+    assert all(value != 0 for value in first + second)
+
+
 def test_hardening_is_idempotent_and_leaves_unknown_generators_alone(monkeypatch):
     # Third-party packages
     from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
