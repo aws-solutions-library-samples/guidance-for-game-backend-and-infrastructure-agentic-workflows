@@ -37,9 +37,12 @@ DIRECT_MINIMUM_PATCHED = {
 # admits the patched release, so the lockfile alone carries the fix. The package may
 # be absent, but any copy that returns must be patched: systeminformation left the
 # lockfile with the unused frontend OpenTelemetry packages, whose host-metrics
-# instrumentation required ^5.31.6.
+# instrumentation required ^5.31.6. cross-spawn (eslint, execa) and ws (jsdom) are
+# dev-only, so the required scan does not see them; npm audit and Dependabot do.
 TRANSITIVE_MINIMUM_PATCHED = {
     "systeminformation": ((5, 33, 16), "GHSA-3f7j-7jwc-fxfj, GHSA-7648-jmwf-vw7j, GHSA-4vjg-vx72-qq4g"),
+    "cross-spawn": ((7, 1, 1), "GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f"),
+    "ws": ((8, 23, 0), "GHSA-37g9-w4hg-h9qr"),
 }
 
 # Transitive dependency -> (first patched version, advisories). The parents' range caps
