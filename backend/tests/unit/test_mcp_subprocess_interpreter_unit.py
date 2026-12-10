@@ -53,6 +53,20 @@ def _never_starts(tmp_path):
     )
 
 
+def _answers_probe(path, base_prefix, prefix=None):
+    """A stand-in interpreter that answers the probe with these prefixes and this version."""
+    return _write_script(
+        path,
+        f'echo "{base_prefix}"\necho "{base_prefix if prefix is None else prefix}"\n'
+        f"echo {sys.version_info[0]}.{sys.version_info[1]}\n",
+    )
+
+
+def _scripts_dir(monkeypatch, directory):
+    """Point ``sysconfig.get_path("scripts")``, the last candidate's source, at ``directory``."""
+    monkeypatch.setattr(factory.sysconfig, "get_path", lambda name: str(directory))
+
+
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="uses POSIX shell interpreter stand-ins")
 
 
@@ -80,22 +94,98 @@ class TestInterpreterChoice:
 
         assert factory._subprocess_interpreter() == (launcher, {})
 
-    def test_a_different_python_on_path_is_rejected(self, tmp_path, monkeypatch):
+    def test_an_interpreter_in_the_scripts_directory_is_used(self, tmp_path, monkeypatch):
         fake = _never_starts(tmp_path)
-        other = _write_script(
-            tmp_path / "other" / "python3", "echo /some/other/prefix\necho 3.13\n"
-        )  # wrong base_prefix: other packages
+        scripts = tmp_path / "scripts"
+        found = _answers_probe(scripts / "python3.13", sys.base_prefix, sys.prefix)
         monkeypatch.setattr(sys, "executable", fake)
         monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
-        monkeypatch.setattr(factory.shutil, "which", lambda name: other)
+        _scripts_dir(monkeypatch, scripts)
+
+        assert factory._subprocess_interpreter() == (found, {})
+
+    def test_a_different_python_in_the_scripts_directory_is_rejected(self, tmp_path, monkeypatch):
+        fake = _never_starts(tmp_path)
+        scripts = tmp_path / "scripts"
+        _answers_probe(scripts / "python3.13", "/some/other/prefix")  # wrong base_prefix: other packages
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
+        _scripts_dir(monkeypatch, scripts)
 
         assert factory._subprocess_interpreter() == (fake, {})
+
+    def test_a_venv_sharing_this_base_prefix_is_rejected(self, tmp_path, monkeypatch):
+        # Same installation and version, but another ``sys.prefix``: the server
+        # would import from another site-packages and miss its own package.
+        fake = _never_starts(tmp_path)
+        scripts = tmp_path / "scripts"
+        _answers_probe(scripts / "python3.13", sys.base_prefix, str(tmp_path / "other-venv"))
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
+        _scripts_dir(monkeypatch, scripts)
+
+        assert factory._subprocess_interpreter() == (fake, {})
+
+    def test_an_interpreter_only_on_path_is_not_a_candidate(self, tmp_path, monkeypatch):
+        # Candidates come from this installation's scripts directory, so a $PATH
+        # entry never gets the parent environment from the probe.
+        fake = _never_starts(tmp_path)
+        on_path = tmp_path / "path-only"
+        _answers_probe(on_path / "python3.13", sys.base_prefix, sys.prefix)
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
+        _scripts_dir(monkeypatch, tmp_path / "no-scripts")
+        monkeypatch.setenv("PATH", str(on_path) + os.pathsep + os.environ.get("PATH", ""))
+
+        assert factory._subprocess_interpreter() == (fake, {})
+
+    def test_a_base_prefix_containing_a_space_is_accepted(self, tmp_path, monkeypatch):
+        # Parsing the probe output with ``split()`` broke the prefix at its space,
+        # so on such a runtime every candidate failed and none could be used.
+        prefix = str(tmp_path / "python runtime 3.13")
+        fake = _never_starts(tmp_path)
+        scripts = tmp_path / "scripts"
+        found = _answers_probe(scripts / "python3.13", prefix)
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.setattr(sys, "base_prefix", prefix)
+        monkeypatch.setattr(sys, "prefix", prefix)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
+        _scripts_dir(monkeypatch, scripts)
+
+        assert factory._subprocess_interpreter() == (found, {})
+
+    def test_every_failed_candidate_logs_a_bounded_one_line_reason(self, tmp_path, monkeypatch):
+        # Without this the "no candidate" warning carries no reason, and the next
+        # runtime change cannot be diagnosed from the hosted logs.
+        noisy = _write_script(
+            tmp_path / "runtime" / "bin" / "real" / "python3.13",
+            f'echo "$0: {LOADER_ERROR}" >&2\necho "{"filler " * 200}" >&2\nexit 127\n',
+        )
+        scripts = tmp_path / "scripts"
+        _answers_probe(scripts / "python3.13", "/some/other/prefix")
+        monkeypatch.setattr(sys, "executable", noisy)
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
+        _scripts_dir(monkeypatch, scripts)
+        messages = []
+        monkeypatch.setattr(factory.logger, "debug", lambda message: messages.append(message))
+
+        assert factory._subprocess_interpreter() == (noisy, {})
+
+        failures = [message for message in messages if "failed the probe" in message]
+        assert len(failures) == 2
+        assert "sys.executable" in failures[0] and "scripts python3.13" in failures[1]
+        for message in failures:
+            reason = message.split("failed the probe: ", 1)[1]
+            assert "\n" not in reason
+            assert len(reason) <= len("exit 127: ") + factory._PROBE_OUTPUT_EXCERPT_CHARS
+        assert LOADER_ERROR in failures[0] and "exit 127" in failures[0]  # from stderr
+        assert "/some/other/prefix" in failures[1] and "exit 0" in failures[1]  # clean exit: from stdout
 
     def test_no_working_candidate_falls_back_and_warns(self, tmp_path, monkeypatch):
         fake = _never_starts(tmp_path)
         monkeypatch.setattr(sys, "executable", fake)
         monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
-        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
+        _scripts_dir(monkeypatch, tmp_path / "no-scripts")
         warnings = []
         monkeypatch.setattr(factory.logger, "warning", lambda message: warnings.append(message))
 
@@ -179,7 +269,7 @@ class TestLibraryDirs:
         )
         monkeypatch.setattr(sys, "executable", fake)
         monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
-        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
+        _scripts_dir(monkeypatch, tmp_path / "no-scripts")
 
         monkeypatch.setattr(factory, "_library_search_dirs", lambda: [python_lib])
         assert factory._subprocess_interpreter() == (fake, {}), "a libpython-only path must fail the probe"
