@@ -236,9 +236,12 @@ def harden_trace_id_generator() -> bool:
     generator, whose state a V2 snapshot copies into every instance. Every tracer
     a provider creates shares the provider's generator object, so replacing that
     object's two methods covers tracers created earlier too. The ID format is
-    kept: X-Ray trace IDs still start with the current epoch seconds. A generator
-    of any other type is left unchanged. Idempotent; never raises; returns True
-    when the provider's generator draws from os.urandom.
+    kept: X-Ray trace IDs still start with the current epoch seconds. Since
+    0.24.0 the distro itself selects its ``snapshot_safe`` generator inside
+    AgentCore Runtime; that one already reads os.urandom, so it is left unchanged
+    and reported as safe. A generator of any other type is left unchanged.
+    Idempotent; never raises; returns True when the provider's generator draws
+    from os.urandom.
     """
     try:
         # Third-party packages
@@ -254,10 +257,21 @@ def harden_trace_id_generator() -> bool:
         except Exception:  # pragma: no cover - the extension ships with the distro
             pass
 
+        snapshot_safe_type: Optional[type] = None
+        try:
+            # Third-party packages
+            from amazon.opentelemetry.distro.snapshot_safe_id_generator import SnapshotSafeIdGenerator
+
+            snapshot_safe_type = SnapshotSafeIdGenerator
+        except Exception:  # pragma: no cover - ships with aws-opentelemetry-distro>=0.24.0
+            pass
+
         generator = getattr(trace.get_tracer_provider(), "id_generator", None)
         if generator is None:
             return False
         if getattr(generator, _HARDENED_MARKER, False):
+            return True
+        if snapshot_safe_type is not None and type(generator) is snapshot_safe_type:
             return True
 
         fresh_trace_id: Callable[[], int]
