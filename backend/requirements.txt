@@ -606,7 +606,7 @@ pyjwt==2.15.1
     # via
     #   game-agent-backend
     #   mcp
-pypdf==6.21.4
+pypdf==7.3.1
     # via game-agent-backend
 pyperclip==1.11.0
     # via fastmcp-slim
