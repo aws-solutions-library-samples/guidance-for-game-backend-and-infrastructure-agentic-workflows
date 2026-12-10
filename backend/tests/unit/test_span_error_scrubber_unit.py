@@ -265,6 +265,14 @@ _SUBPROCESS_PRELUDE = textwrap.dedent("""
 
     provider = TracerProvider()
     builtins._gbaw_memory = InMemorySpanExporter()
+    if {failing_first!r}:
+        class _FailsToShutDown:
+            def on_start(self, *a, **k): pass
+            def on_end(self, *a, **k): pass
+            def _on_ending(self, *a, **k): pass
+            def shutdown(self): raise RuntimeError("shutdown failed")
+            def force_flush(self, *a, **k): return True
+        provider.add_span_processor(_FailsToShutDown())
     provider.add_span_processor(SimpleSpanProcessor(builtins._gbaw_memory))
     if {drift!r}:
         class _Drifted:
@@ -297,9 +305,10 @@ _FAKE_SERVER = textwrap.dedent(f"""
     """)
 
 
-def _run_subprocess_server(tmp_path, *, drift=False, opt_in=False):
+def _run_subprocess_server(tmp_path, *, drift=False, opt_in=False, startup_code=None, failing_first=False):
     (tmp_path / "fake_mcp_server.py").write_text(_FAKE_SERVER, encoding="utf-8")
-    code = _SUBPROCESS_PRELUDE.format(drift=drift) + _build_startup_code("eks-mcp-server", "fake_mcp_server", "main")
+    startup = startup_code or _build_startup_code("eks-mcp-server", "fake_mcp_server", "main")
+    code = _SUBPROCESS_PRELUDE.format(drift=drift, failing_first=failing_first) + startup
     env = dict(os.environ)
     env["PYTHONPATH"] = str(tmp_path)
     env.pop(scrubber.CAPTURE_TRACE_CONTENT_VAR, None)
@@ -540,3 +549,29 @@ class TestReviewHardening:
         with provider.get_tracer("t").start_as_current_span("after-failure"):
             pass
         assert sent.get_finished_spans() == ()
+
+
+class TestReviewNotes:
+    """Follow-ups from the #839 review."""
+
+    def test_a_processor_holding_nested_processors_raises(self):
+        # Third-party packages
+        from opentelemetry.sdk.trace import SynchronousMultiSpanProcessor
+
+        provider = TracerProvider()
+        nested = SynchronousMultiSpanProcessor()
+        nested.add_span_processor(SimpleSpanProcessor(InMemorySpanExporter()))
+        provider.add_span_processor(nested)
+        with pytest.raises(ScrubberInstallError):
+            install_span_error_scrubber(provider)
+
+    def test_a_subprocess_whose_scrubber_cannot_load_exports_nothing(self, tmp_path, monkeypatch):
+        # Local modules
+        import utils.mcp_client_factory as factory
+
+        monkeypatch.setattr(factory, "SPAN_ERROR_SCRUBBER_PATH", str(tmp_path / "missing_scrubber.py"))
+        startup = factory._build_startup_code("eks-mcp-server", "fake_mcp_server", "main")
+        assert "missing_scrubber.py" in startup
+        # A processor whose shutdown raises comes first: a plain provider shutdown would stop there
+        # and leave the in-memory exporter receiving spans.
+        assert _run_subprocess_server(tmp_path, startup_code=startup, failing_first=True) == []

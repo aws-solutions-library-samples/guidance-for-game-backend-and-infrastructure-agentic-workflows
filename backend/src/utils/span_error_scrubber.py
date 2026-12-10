@@ -210,9 +210,10 @@ def _wrap(exporter: Any) -> Any:
 
 
 # Attribute names under which a span processor of unknown type might hold an
-# exporter. A processor carrying one that the installer does not recognise is an
+# exporter, or nested span processors (a multi-span processor added to the
+# provider). A processor carrying one that the installer does not recognise is an
 # export path it cannot wrap, so installing fails instead of passing silently.
-_EXPORTER_LIKE_ATTRIBUTES = ("_exporter", "_span_exporter", "exporter")
+_EXPORTER_LIKE_ATTRIBUTES = ("_exporter", "_span_exporter", "exporter", "_span_processors")
 
 # Attribute names under which a sampler holds a delegate sampler (ParentBased,
 # the distro's AlwaysRecordSampler) and the attribute under which the distro's
@@ -276,7 +277,7 @@ def install_span_error_scrubber(provider: Any = None) -> int:
             processor.span_exporter = _wrap(processor.span_exporter)
             wrapped += 1
         elif any(hasattr(processor, name) for name in _EXPORTER_LIKE_ATTRIBUTES):
-            raise ScrubberInstallError("span processor holds an exporter the scrubber does not recognise")
+            raise ScrubberInstallError("span processor holds an export path the scrubber does not recognise")
     return wrapped
 
 

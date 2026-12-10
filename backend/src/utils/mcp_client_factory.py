@@ -113,9 +113,11 @@ def _scrubber_bootstrap() -> str:
 
     An auto-instrumented subprocess builds its own tracer provider and exporter
     before this code runs. The loaded module wraps that exporter, or, if it cannot,
-    shuts the provider down so the subprocess exports no spans (fail closed). If
-    the module itself cannot be loaded, this code shuts the provider down directly.
-    It never stops the server from starting.
+    stops the provider exporting so the subprocess exports no spans (fail closed).
+    If the module itself cannot be loaded, this code does the same directly: it
+    detaches the provider's span processors, discards queued spans and shuts each
+    processor down on its own, then shuts the provider down. It never stops the
+    server from starting.
     """
     return (
         "try:\n"
@@ -127,7 +129,21 @@ def _scrubber_bootstrap() -> str:
         "except Exception:\n"
         "    try:\n"
         "        from opentelemetry import trace as _gbaw_t\n"
-        "        getattr(_gbaw_t.get_tracer_provider(), 'shutdown', lambda: None)()\n"
+        "        _gbaw_p = _gbaw_t.get_tracer_provider()\n"
+        "        _gbaw_a = getattr(_gbaw_p, '_active_span_processor', None)\n"
+        "        _gbaw_ps = getattr(_gbaw_a, '_span_processors', None)\n"
+        "        if isinstance(_gbaw_ps, tuple):\n"
+        "            _gbaw_a._span_processors = ()\n"
+        "            for _gbaw_x in _gbaw_ps:\n"
+        "                try:\n"
+        "                    getattr(getattr(_gbaw_x, '_batch_processor', None), '_queue', []).clear()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "                try:\n"
+        "                    _gbaw_x.shutdown()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "        getattr(_gbaw_p, 'shutdown', lambda: None)()\n"
         "    except Exception:\n"
         "        pass\n"
     )
