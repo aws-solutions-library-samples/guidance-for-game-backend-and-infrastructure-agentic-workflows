@@ -28,8 +28,8 @@ separate:
 
 ## Document Information
 
-- **Version**: 2.2
-- **Last Updated**: 2026-10-15
+- **Version**: 2.3
+- **Last Updated**: 2026-12-10
 - **Status**: Approved for the deployed chat path; planned-control analysis for
   the optional operations control plane
 - **Author**: Security Engineering
@@ -174,7 +174,7 @@ detail in [`SECURITY.md`](../SECURITY.md#trust-boundaries--data-flow).
 | I4 | Conversation history exposure | Memory System | User-scoped sessions keyed by a pseudonymous `actor_id` (a digest of the verified subject), encryption at rest | Deployed |
 | I5 | Internal infrastructure details | AI Responses | Guardrails regex filters | Deployed |
 | I6 | Customer data cross-contamination | Multi-tenant | User-scoped sessions, separate contexts | Deployed |
-| I7 | Prompt/response content in exported traces | Observability | Startup redaction guard: GenAI content capture off, span attributes redacted, agent-span system prompt dropped or redacted (by Strands version) and error-path text dropped, and MCP tool-content instrumentation suppressed by default; opt-in fails closed. Fail-open on a skipped guard path: a missing or renamed internal leaves that content exportable until fixed, surfaced by one content-free WARNING per path and an incomplete-redaction startup posture line, with the signature-pin and direct-import tests as the CI drift guard. SDK- and service-produced spans (AWS SDK error text, memory service spans) stay open and are documented in SECURITY.md. | Residual |
+| I7 | Prompt/response content in exported traces | Observability | Startup redaction guard: GenAI content capture off, span attributes redacted, agent-span system prompt dropped or redacted (by Strands version) and error-path text dropped, and MCP tool-content instrumentation suppressed by default; opt-in fails closed. Fail-open on a skipped guard path: a missing or renamed internal leaves that content exportable until fixed, surfaced by one content-free WARNING per path and an incomplete-redaction startup posture line, with the signature-pin and direct-import tests as the CI drift guard. AWS SDK error messages and stack traces are scrubbed at the span-exporter boundary in the runtime and the MCP subprocesses, which fail closed and export no spans if the scrubber cannot be installed (#578). Service-produced memory spans stay open; both are documented in SECURITY.md. | Residual |
 
 ### Denial of Service
 
@@ -837,3 +837,4 @@ Append-only ledger (authoritative audit)
 | 2.0 | 2026-09-21 | Security Eng | Split into the deployed read-only chat path (Part I) and the optional, default-disabled operations control plane (Part II). Added trust boundaries O1-O8, per-boundary STRIDE, attack trees, and explicit residual risks for operations APIs, direct approval, immutable prepared operations, replay/stale-approval/cancellation, source-control prepare/executor, remote MCP clients, separate provider-write roles, bounded autonomy, emergency disablement, budget/authority limits, indirect prompt injection, confused deputy, audit integrity, and fail-closed recovery (issue #280). |
 | 2.1 | 2026-10-14 | Security Eng | Scope topics (General Programming Help, Entertainment and Casual Chat) now block on user input only and are detect-only on output (#530). T1, the Jailbreak Attempts row, and the Role override leaf in Appendix A now say topic constraints apply to input only, and the Jailbreak Attempts row says PII anonymization applies to output only. Residual risk is recorded in SECURITY.md. |
 | 2.2 | 2026-10-15 | Security Eng | Added the chat proposal handoff trust boundary O9 and threats OP-H1 through OP-H7, and an attack-tree branch for the handoff, consistent with the proposed ADR 0008 (issue #555). The chat runtime stays off the proxy path; model output is an untrusted, fenced proposal; identity, tenant, and workspace are server-owned; approval never travels through chat or model output. The chat runtime still receives a Cognito access token every operations API accepts (action, dispatch, and control), so the "chat gains no operations credential" invariant holds only once token-audience separation across all operations authorizers (OP-H7) is implemented; the same residual applies to the read-only observation routes (E1), which share the authorizer audience on the operations phase branches. |
+| 2.3 | 2026-12-10 | Security Eng | I7: AWS SDK error messages and stack traces are now scrubbed from exported spans at the span-exporter boundary, in the runtime process and in every MCP server subprocess; a subprocess that cannot install the scrubber exports no spans (issue #578). Service-produced memory spans remain a residual. |

@@ -82,6 +82,19 @@ OpenTelemetry log records:
   the root-logger export handler, which is the hosted runtime. The opt-in and a
   non-hosted run do not install it. SECURITY.md lists the paths this leaves open.
 
+* The AWS SDK (botocore) instrumentation records an AWS API error as the span
+  status description (``str(error)``) and as an ``exception`` span event with
+  ``exception.message`` and ``exception.stacktrace``; an AWS error message can
+  echo what the user typed, and no instrumentation setting turns this off. While
+  redacting, the guard wraps the span exporters reachable from this process's
+  tracer provider (including one its sampler holds) with
+  ``utils.span_error_scrubber``, which drops those two attributes
+  and reduces an error status description to the exception class name at export
+  time (#578). The MCP server subprocesses, which have their own tracer providers,
+  install the same scrubber from their startup code and shut their provider down
+  if they cannot (see ``utils.mcp_client_factory``). If the runtime-process install
+  fails, the guard records a skipped path.
+
 The hosted default is to carry no content: capture is off, the Strands redaction
 token is present, the agent-span and error-path wrappers are installed, the MCP
 client exception logs are filtered, the MCP tool-content instrumentation is
@@ -639,6 +652,26 @@ def _install_memory_client_filter() -> None:
         _warn_guard_path_skipped("memory client logging filter", exc)
 
 
+def _install_span_error_scrubber() -> None:
+    """Wrap this process's span exporters with the error-text scrubber (#578).
+
+    A process without an SDK tracer provider (a local run not started under
+    ``opentelemetry-instrument``) exports nothing, so there is nothing to wrap. A
+    provider the scrubber cannot inspect or wrap is recorded as a skipped path, so
+    the startup posture reports redaction as incomplete.
+    """
+    try:
+        # Local modules
+        from utils.span_error_scrubber import SCRUBBER_GUARD_PATH, install_span_error_scrubber
+    except Exception as exc:  # pragma: no cover - defensive, never fail startup
+        _warn_guard_path_skipped("span exporter error-text scrubber", exc)
+        return
+    try:
+        install_span_error_scrubber()
+    except Exception as exc:
+        _warn_guard_path_skipped(SCRUBBER_GUARD_PATH, exc)
+
+
 def apply_trace_content_guard(env: "os._Environ[str] | dict[str, str] | None" = None) -> TraceContentDecision:
     """Apply the resolved content switches to the environment in place.
 
@@ -651,7 +684,8 @@ def apply_trace_content_guard(env: "os._Environ[str] | dict[str, str] | None" = 
     in this process, adds ``aws_mcp`` to the disabled-instrumentations list (an
     already-set list, or an unset list in a hosted runtime) so subprocesses
     inherit the exclusion, and checks that ``aws_mcp`` is still the distro's MCP
-    instrumentor entry point, recording a skipped path if it is not. In a
+    instrumentor entry point, recording a skipped path if it is not, and wraps
+    this process's span exporters with the AWS SDK error-text scrubber. In a
     hosted runtime it also filters the AgentCore Memory SDK client logger to
     WARNING and above; a non-hosted run and the opt-in leave it alone. Returns the
     decision for logging and tests.
@@ -671,6 +705,7 @@ def apply_trace_content_guard(env: "os._Environ[str] | dict[str, str] | None" = 
             _install_mcp_logging_filter()
             _uninstrument_mcp()
             _verify_mcp_entry_point()
+            _install_span_error_scrubber()
             if _hosted_runtime(target):
                 _install_memory_client_filter()
         finally:

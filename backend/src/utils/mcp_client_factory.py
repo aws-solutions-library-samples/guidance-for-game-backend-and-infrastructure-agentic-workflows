@@ -16,7 +16,6 @@ Performance Optimization:
 # Standard library
 import importlib.metadata
 import os
-import shutil
 import sys
 import threading
 import time
@@ -103,11 +102,44 @@ def is_valid_aws_labs_mcp_server(server_name: str) -> bool:
     return True
 
 
+# Self-contained module that scrubs free-text AWS SDK error content from exported
+# spans (#578). Each MCP server subprocess loads it by file path, so the server
+# never sees the application's packages on sys.path.
+SPAN_ERROR_SCRUBBER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "span_error_scrubber.py")
+
+
+def _scrubber_bootstrap() -> str:
+    """Startup code that installs the span error-text scrubber in an MCP subprocess.
+
+    An auto-instrumented subprocess builds its own tracer provider and exporter
+    before this code runs. The loaded module wraps that exporter, or, if it cannot,
+    shuts the provider down so the subprocess exports no spans (fail closed). If
+    the module itself cannot be loaded, this code shuts the provider down directly.
+    It never stops the server from starting.
+    """
+    return (
+        "try:\n"
+        "    import importlib.util as _gbaw_u\n"
+        f"    _gbaw_s = _gbaw_u.spec_from_file_location('_gbaw_span_error_scrubber', {SPAN_ERROR_SCRUBBER_PATH!r})\n"
+        "    _gbaw_m = _gbaw_u.module_from_spec(_gbaw_s)\n"
+        "    _gbaw_s.loader.exec_module(_gbaw_m)\n"
+        "    _gbaw_m.install_in_subprocess()\n"
+        "except Exception:\n"
+        "    try:\n"
+        "        from opentelemetry import trace as _gbaw_t\n"
+        "        getattr(_gbaw_t.get_tracer_provider(), 'shutdown', lambda: None)()\n"
+        "    except Exception:\n"
+        "        pass\n"
+    )
+
+
 def _build_startup_code(server_name: str, module: str, func: str) -> str:
     """
     Build Python startup code for an MCP server entry point.
 
-    Most servers just import+call their entry point; read-only-filesystem needs
+    Every server's startup code first installs the span error-text scrubber
+    (``_scrubber_bootstrap``, #578). Most servers then just import+call their
+    entry point; read-only-filesystem needs
     are handled via env vars in create_mcp_client. The billing-cost-management
     server is the exception: it writes a SQLite session DB to a path hardcoded
     relative to its own package dir (utilities/sql_utils.py:get_session_db_path),
@@ -117,8 +149,9 @@ def _build_startup_code(server_name: str, module: str, func: str) -> str:
     module's _SESSION_DB_PATH global before main() runs. Guarded so an upstream
     refactor degrades gracefully rather than hard-failing startup.
     """
+    bootstrap = _scrubber_bootstrap()
     if "billing-cost-management" in server_name:
-        return (
+        return bootstrap + (
             "import os, uuid\n"
             "try:\n"
             "    from awslabs.billing_cost_management_mcp_server.utilities import sql_utils as _sql\n"
@@ -129,25 +162,24 @@ def _build_startup_code(server_name: str, module: str, func: str) -> str:
             "    import sys as _sys; print(f'billing-mcp db-path patch skipped: {_e}', file=_sys.stderr)\n"
             f"from {module} import {func}; {func}()"
         )
-    return f"from {module} import {func}; {func}()"
+    return bootstrap + f"from {module} import {func}; {func}()"
 
 
 def _resolve_mcp_command(server_name: str) -> List[str]:
     """
     Resolve MCP server to a runnable command.
 
-    Tries console script on PATH first (works in Docker/venv), then falls back
-    to entry point resolution via importlib.metadata (works in AgentCore
-    direct_code_deploy where console scripts aren't on PATH).
+    Resolves the installed entry point via importlib.metadata and runs it through
+    ``_build_startup_code``, so the subprocess installs the span error-text
+    scrubber before the server starts (#578). This works everywhere the server
+    package is installed, including AgentCore direct_code_deploy, where console
+    scripts aren't on PATH. The fallback derives the module from the AWS Labs
+    naming convention and uses the same startup code. A console script is never
+    run directly: it would start the server without the scrubber bootstrap.
     """
     executable_name = f"awslabs.{server_name}"
 
-    # Try console script on PATH first (Docker, venv, standard pip install)
-    if shutil.which(executable_name):
-        logger.debug(f"📍 {server_name}: using console script on PATH")
-        return [executable_name]
-
-    # Resolve via importlib.metadata entry points (AgentCore direct_code_deploy)
+    # Resolve via importlib.metadata entry points
     try:
         eps = importlib.metadata.entry_points()
         # Python 3.9-3.11: entry_points() returns a dict keyed by group; Python
@@ -202,7 +234,7 @@ def create_mcp_client(server_name: str, use_cache: bool = True) -> Optional[MCPC
         try:
             logger.debug(f"🚀 Creating {server_name} MCP client (attempt {attempt}/{MCP_CREATE_MAX_ATTEMPTS})")
 
-            # Resolve the MCP server command (console script or entry point fallback)
+            # Resolve the MCP server command (entry point first, see _resolve_mcp_command)
             mcp_cmd = _resolve_mcp_command(server_name)
 
             # Build environment - inherit parent env for IAM role credentials
