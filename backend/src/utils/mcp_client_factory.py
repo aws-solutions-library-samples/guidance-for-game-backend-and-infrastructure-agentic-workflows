@@ -16,7 +16,6 @@ Performance Optimization:
 # Standard library
 import importlib.metadata
 import os
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -91,7 +90,31 @@ def _errlog_for(server_name: str) -> Optional[TextIO]:
 _INTERPRETER_PROBE_TIMEOUT_SECONDS = 10
 # ctypes needs libffi and ssl needs the TLS library, so a launch path that only
 # finds libpython fails this probe instead of failing later inside a server.
-_INTERPRETER_PROBE_CODE = "import sys, ctypes, ssl; print(sys.base_prefix); print('%d.%d' % sys.version_info[:2])"
+# Both prefixes are printed: ``base_prefix`` pins the installation and version,
+# ``prefix`` pins the ``site-packages`` the subprocess imports from, which a venv
+# interpreter of the same installation does not share.
+_INTERPRETER_PROBE_CODE = (
+    "import sys, ctypes, ssl; print(sys.base_prefix); print(sys.prefix); print('%d.%d' % sys.version_info[:2])"
+)
+# The probe runs the candidate with ``-I`` (no PYTHON* environment, no user
+# site-packages) but NOT ``-S``: ``site`` is what applies a venv's ``pyvenv.cfg``,
+# so under ``-S`` a venv interpreter reports its base installation as
+# ``sys.prefix`` and the check above could never fail. Importing ``site`` costs
+# about 2ms per candidate (a 31.7ms probe became 34.0ms against this repo's 418
+# installed packages) and runs no code the servers would not run anyway: they are
+# started as ``[interpreter, "-c", code]``, with ``site`` enabled, so the probe
+# exercises the startup path it is there to validate.
+_INTERPRETER_PROBE_ARGS = ("-I", "-c", _INTERPRETER_PROBE_CODE)
+# A failed candidate's own output is the only evidence of why it failed, so a
+# bounded single-line excerpt of it goes to the debug line and, when every
+# candidate fails, to the warning as well: the hosted runtime logs at INFO
+# (``settings.LOG_LEVEL`` defaults to it and the deploy scripts leave it there),
+# so a reason only at debug never reaches its logs. That warning is emitted once
+# per process and holds at most five reasons, one per candidate. The excerpt is
+# the child's output only, never the environment it was given, so a private
+# search path or a credential in that environment cannot reach the logs
+# through it.
+_PROBE_OUTPUT_EXCERPT_CHARS = 500
 # Directories the dynamic loader searches by default; they never need adding.
 _DEFAULT_LIBRARY_DIRS = frozenset({"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"})
 _subprocess_interpreter_choice: Optional[Tuple[str, Dict[str, str]]] = None
@@ -165,39 +188,61 @@ def _interpreter_candidates() -> List[Tuple[str, str, Dict[str, str]]]:
         existing = os.environ.get("LD_LIBRARY_PATH", "")
         library_path = os.pathsep.join(library_dirs + ([existing] if existing else []))
         candidates.append(("sys.executable+LD_LIBRARY_PATH", executable, {"LD_LIBRARY_PATH": library_path}))
+    # This installation's own scripts directory, NOT ``$PATH``: a ``$PATH`` lookup
+    # resolves whatever interpreter the environment points at, and the probe hands
+    # the candidate the parent environment before it is validated.
+    scripts_dir = sysconfig.get_path("scripts")
+    seen = {path for _, path, candidate_env in candidates if not candidate_env}
     for name in (f"python{sys.version_info[0]}.{sys.version_info[1]}", f"python{sys.version_info[0]}"):
-        found = shutil.which(name)
-        if found:
-            candidates.append((f"PATH {name}", found, {}))
+        found = os.path.join(scripts_dir, name)
+        if found not in seen and os.path.isfile(found) and os.access(found, os.X_OK):
+            seen.add(found)
+            candidates.append((f"scripts {name}", found, {}))
     return candidates
 
 
-def _starts_this_python(executable: str, extra_env: Dict[str, str]) -> bool:
-    """Whether ``executable`` (with ``extra_env``) starts the same Python as this process."""
+def _probe_excerpt(text: str) -> str:
+    """``text`` as one bounded line, for a debug log (see ``_PROBE_OUTPUT_EXCERPT_CHARS``)."""
+    return " ".join(text.split())[:_PROBE_OUTPUT_EXCERPT_CHARS]
+
+
+def _starts_this_python(executable: str, extra_env: Dict[str, str]) -> Tuple[bool, str]:
+    """Whether ``executable`` (with ``extra_env``) starts the same Python as this process.
+
+    Returns that answer and, when it is no, a bounded one-line excerpt of the
+    candidate's own output, which is the only evidence of why it failed.
+    """
     try:
         result = subprocess.run(
-            [executable, "-I", "-S", "-c", _INTERPRETER_PROBE_CODE],
+            [executable, *_INTERPRETER_PROBE_ARGS],
             env={**os.environ, **extra_env},
             capture_output=True,
             text=True,
             timeout=_INTERPRETER_PROBE_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    expected = [sys.base_prefix, "%d.%d" % sys.version_info[:2]]
-    return result.returncode == 0 and result.stdout.split() == expected
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, _probe_excerpt(f"{type(e).__name__}: {e}")
+    expected = [sys.base_prefix, sys.prefix, "%d.%d" % sys.version_info[:2]]
+    if result.returncode == 0 and result.stdout.splitlines() == expected:
+        return True, ""
+    # stdout on a clean exit: the candidate started another Python, and the
+    # prefixes it printed are what identify it.
+    excerpt = _probe_excerpt(result.stderr or result.stdout)
+    return False, f"exit {result.returncode}" + (f": {excerpt}" if excerpt else "")
 
 
 def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
     """Return the interpreter and extra environment for MCP server subprocesses.
 
     Probes the candidates from ``_interpreter_candidates`` once per process and
-    caches the first that starts the same Python (same ``sys.base_prefix`` and
-    version, so the subprocess sees the same packages) and imports ``ctypes`` and
-    ``ssl``. If none does, it falls
-    back to ``sys.executable`` and logs the failure, so a server that cannot start
-    still reports through the normal MCP fallback path.
+    caches the first that starts the same Python (same ``sys.base_prefix``,
+    ``sys.prefix`` and version, so the subprocess sees the same packages) and
+    imports ``ctypes`` and ``ssl``. Each candidate that fails logs why at debug,
+    and when none starts this Python the warning below carries every candidate's
+    reason, so it can be diagnosed from the hosted logs alone. It then falls back
+    to ``sys.executable``, so a server that cannot start still reports through
+    the normal MCP fallback path.
     """
     global _subprocess_interpreter_choice
     with _subprocess_interpreter_lock:
@@ -205,15 +250,16 @@ def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
             return _subprocess_interpreter_choice
         tried: List[str] = []
         for strategy, executable, extra_env in _interpreter_candidates():
-            tried.append(strategy)
-            if _starts_this_python(executable, extra_env):
-                if strategy != "sys.executable":
-                    detail = f" {extra_env['LD_LIBRARY_PATH']}" if "LD_LIBRARY_PATH" in extra_env else ""
-                    logger.info(
-                        f"MCP subprocess interpreter: using {strategy}{detail} (sys.executable cannot start alone)"
-                    )
-                _subprocess_interpreter_choice = (executable, extra_env)
-                return _subprocess_interpreter_choice
+            started, reason = _starts_this_python(executable, extra_env)
+            if not started:
+                logger.debug(f"MCP subprocess interpreter: {strategy} ({executable}) failed the probe: {reason}")
+                tried.append(f"{strategy} ({reason})" if reason else strategy)
+                continue
+            if strategy != "sys.executable":
+                detail = f" {extra_env['LD_LIBRARY_PATH']}" if "LD_LIBRARY_PATH" in extra_env else ""
+                logger.info(f"MCP subprocess interpreter: using {strategy}{detail} (sys.executable cannot start alone)")
+            _subprocess_interpreter_choice = (executable, extra_env)
+            return _subprocess_interpreter_choice
         logger.warning(f"MCP subprocess interpreter: no candidate started this Python (tried: {', '.join(tried)})")
         _subprocess_interpreter_choice = (sys.executable, {})
         return _subprocess_interpreter_choice
