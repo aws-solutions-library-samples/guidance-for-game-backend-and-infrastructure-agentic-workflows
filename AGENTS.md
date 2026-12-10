@@ -116,7 +116,11 @@ overview or review prose.
   `backend/src/utils/mcp_client_factory.py` redirects AWS API MCP's `HOME` and
   working directory, and Billing MCP's logs and SQLite session database, to
   writable temporary storage. Preserve `READ_OPERATIONS_ONLY` and the EKS/Cost
-  tool guards when changing subprocess startup.
+  tool guards when changing subprocess startup. The hosted `sys.executable`
+  cannot start a child process on its own, because the runtime's shared
+  libraries are on a private search path. Start Python subprocesses through
+  `_subprocess_interpreter()` there, and verify a subprocess change with a live
+  EKS or Cost probe, not only local tests.
 - The orchestrator derives AgentCore Memory's actor ID through
   `backend/src/utils/memory_identity.py`, using a domain-separated SHA-256 digest
   of the trusted user identifier. Never send a raw Cognito subject to the memory
