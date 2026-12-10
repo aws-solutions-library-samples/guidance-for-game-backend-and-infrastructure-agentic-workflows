@@ -80,14 +80,20 @@ def _errlog_for(server_name: str) -> Optional[TextIO]:
 
 # MCP servers run as subprocesses of this interpreter. On the AgentCore Python
 # runtime, ``sys.executable`` can be a binary that cannot start on its own: the
-# runtime launches it with its shared ``libpython`` directory, but that path is
-# not in the environment the process passes on, so a child started from
-# ``sys.executable`` fails with "error while loading shared libraries:
-# libpython3.13.so.1.0". Every stdio MCP server then exits before it answers
-# ``initialize``. ``_subprocess_interpreter`` probes the candidate launch paths
-# once per process and uses the first one that starts the same Python.
+# runtime launches it with a private shared-library search path (for its
+# ``libpython`` and libraries such as ``libffi``), but that path is not in the
+# environment the process passes on. A child started from ``sys.executable``
+# then fails with "error while loading shared libraries: libpython3.13.so.1.0",
+# or later with "ImportError: libffi.so.6", and every stdio MCP server exits
+# before it answers ``initialize``. ``_subprocess_interpreter`` probes the
+# candidate launch paths once per process and uses the first one that starts the
+# same Python and can load the extension modules that need shared libraries.
 _INTERPRETER_PROBE_TIMEOUT_SECONDS = 10
-_INTERPRETER_PROBE_CODE = "import sys; print(sys.base_prefix); print('%d.%d' % sys.version_info[:2])"
+# ctypes needs libffi and ssl needs the TLS library, so a launch path that only
+# finds libpython fails this probe instead of failing later inside a server.
+_INTERPRETER_PROBE_CODE = "import sys, ctypes, ssl; print(sys.base_prefix); print('%d.%d' % sys.version_info[:2])"
+# Directories the dynamic loader searches by default; they never need adding.
+_DEFAULT_LIBRARY_DIRS = frozenset({"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib"})
 _subprocess_interpreter_choice: Optional[Tuple[str, Dict[str, str]]] = None
 _subprocess_interpreter_lock = threading.Lock()
 
@@ -109,20 +115,56 @@ def _libpython_dirs() -> List[str]:
     return found
 
 
+def _loaded_library_dirs(maps_path: str = "/proc/self/maps") -> List[str]:
+    """Directories of the shared libraries (``lib*.so*``) this process has loaded.
+
+    Read from ``/proc/self/maps`` on Linux; empty elsewhere. These are the
+    directories the runtime's private search path resolved, so a child given
+    them on ``LD_LIBRARY_PATH`` can load the same libraries.
+    """
+    found: List[str] = []
+    try:
+        with open(maps_path, encoding="utf-8", errors="replace") as maps:
+            for line in maps:
+                fields = line.split(None, 5)
+                if len(fields) < 6:
+                    continue
+                path = fields[5].strip()
+                name = os.path.basename(path)
+                if not path.startswith("/") or not name.startswith("lib") or ".so" not in name:
+                    continue
+                directory = os.path.dirname(path)
+                if directory not in found and directory not in _DEFAULT_LIBRARY_DIRS:
+                    found.append(directory)
+    except OSError:
+        return []
+    return found
+
+
+def _library_search_dirs() -> List[str]:
+    """``libpython``'s directory first, then the other loaded-library directories."""
+    ordered: List[str] = []
+    for directory in _libpython_dirs() + _loaded_library_dirs():
+        if directory not in ordered:
+            ordered.append(directory)
+    return ordered
+
+
 def _interpreter_candidates() -> List[Tuple[str, str, Dict[str, str]]]:
     """Return ``(strategy, executable, extra_env)`` launch candidates, most direct first."""
     executable = sys.executable
     candidates: List[Tuple[str, str, Dict[str, str]]] = [("sys.executable", executable, {})]
-    existing = os.environ.get("LD_LIBRARY_PATH", "")
-    for directory in _libpython_dirs():
-        library_path = directory + (os.pathsep + existing if existing else "")
-        candidates.append(("sys.executable+LD_LIBRARY_PATH", executable, {"LD_LIBRARY_PATH": library_path}))
     # A launcher next to a ``real`` directory (``bin/python3.13`` for ``bin/real/python3.13``).
     parent = os.path.dirname(executable)
     if os.path.basename(parent) == "real":
         sibling = os.path.join(os.path.dirname(parent), os.path.basename(executable))
         if os.path.isfile(sibling) and os.access(sibling, os.X_OK):
             candidates.append(("launcher", sibling, {}))
+    library_dirs = _library_search_dirs()
+    if library_dirs:
+        existing = os.environ.get("LD_LIBRARY_PATH", "")
+        library_path = os.pathsep.join(library_dirs + ([existing] if existing else []))
+        candidates.append(("sys.executable+LD_LIBRARY_PATH", executable, {"LD_LIBRARY_PATH": library_path}))
     for name in (f"python{sys.version_info[0]}.{sys.version_info[1]}", f"python{sys.version_info[0]}"):
         found = shutil.which(name)
         if found:
@@ -152,7 +194,8 @@ def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
 
     Probes the candidates from ``_interpreter_candidates`` once per process and
     caches the first that starts the same Python (same ``sys.base_prefix`` and
-    version, so the subprocess sees the same packages). If none does, it falls
+    version, so the subprocess sees the same packages) and imports ``ctypes`` and
+    ``ssl``. If none does, it falls
     back to ``sys.executable`` and logs the failure, so a server that cannot start
     still reports through the normal MCP fallback path.
     """
@@ -165,7 +208,10 @@ def _subprocess_interpreter() -> Tuple[str, Dict[str, str]]:
             tried.append(strategy)
             if _starts_this_python(executable, extra_env):
                 if strategy != "sys.executable":
-                    logger.info(f"MCP subprocess interpreter: using {strategy} (sys.executable cannot start alone)")
+                    detail = f" {extra_env['LD_LIBRARY_PATH']}" if "LD_LIBRARY_PATH" in extra_env else ""
+                    logger.info(
+                        f"MCP subprocess interpreter: using {strategy}{detail} (sys.executable cannot start alone)"
+                    )
                 _subprocess_interpreter_choice = (executable, extra_env)
                 return _subprocess_interpreter_choice
         logger.warning(f"MCP subprocess interpreter: no candidate started this Python (tried: {', '.join(tried)})")

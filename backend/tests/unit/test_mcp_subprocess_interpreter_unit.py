@@ -64,7 +64,7 @@ class TestInterpreterChoice:
         library_dir = str(tmp_path / "runtime" / "lib")
         fake = _needs_library_dir(tmp_path, library_dir)
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [library_dir])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [library_dir])
         monkeypatch.setenv("LD_LIBRARY_PATH", "/existing")
 
         executable, extra_env = factory._subprocess_interpreter()
@@ -76,7 +76,7 @@ class TestInterpreterChoice:
         fake = _never_starts(tmp_path)
         launcher = _write_script(tmp_path / "runtime" / "bin" / "python3.13", f'exec "{sys.executable}" "$@"\n')
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
 
         assert factory._subprocess_interpreter() == (launcher, {})
 
@@ -86,7 +86,7 @@ class TestInterpreterChoice:
             tmp_path / "other" / "python3", "echo /some/other/prefix\necho 3.13\n"
         )  # wrong base_prefix: other packages
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
         monkeypatch.setattr(factory.shutil, "which", lambda name: other)
 
         assert factory._subprocess_interpreter() == (fake, {})
@@ -94,7 +94,7 @@ class TestInterpreterChoice:
     def test_no_working_candidate_falls_back_and_warns(self, tmp_path, monkeypatch):
         fake = _never_starts(tmp_path)
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [])
         monkeypatch.setattr(factory.shutil, "which", lambda name: None)
         warnings = []
         monkeypatch.setattr(factory.logger, "warning", lambda message: warnings.append(message))
@@ -133,6 +133,62 @@ class TestInterpreterChoice:
         assert factory._libpython_dirs() == []
 
 
+class TestLibraryDirs:
+    MAPS = (
+        "aaaa-bbbb r-xp 00000000 08:01 1 /opt/runtime/python3.13/bin/real/python3.13\n"
+        "aaaa-bbbb r-xp 00000000 08:01 2 /opt/runtime/python3.13/lib/libpython3.13.so.1.0\n"
+        "aaaa-bbbb r-xp 00000000 08:01 3 /opt/runtime/deps/lib64/libffi.so.6.0.4\n"
+        "aaaa-bbbb r--p 00000000 08:01 3 /opt/runtime/deps/lib64/libffi.so.6.0.4\n"
+        "aaaa-bbbb r-xp 00000000 08:01 4 /usr/lib64/libc.so.6\n"
+        "aaaa-bbbb r-xp 00000000 08:01 5 /var/task/_cffi_backend.cpython-313-aarch64-linux-gnu.so\n"
+        "aaaa-bbbb rw-p 00000000 00:00 0 [heap]\n"
+        "aaaa-bbbb rw-p 00000000 00:00 0\n"
+    )
+
+    def test_loaded_library_dirs_lists_private_library_dirs_once(self, tmp_path):
+        maps = tmp_path / "maps"
+        maps.write_text(self.MAPS)
+
+        assert factory._loaded_library_dirs(str(maps)) == ["/opt/runtime/python3.13/lib", "/opt/runtime/deps/lib64"]
+
+    def test_loaded_library_dirs_is_empty_without_proc(self, tmp_path):
+        assert factory._loaded_library_dirs(str(tmp_path / "missing")) == []
+
+    @pytest.mark.skipif(not os.path.exists("/proc/self/maps"), reason="Linux /proc only")
+    def test_loaded_library_dirs_reads_this_process(self):
+        assert all(os.path.isabs(directory) for directory in factory._loaded_library_dirs())
+
+    def test_search_dirs_put_libpython_first_without_duplicates(self, monkeypatch):
+        monkeypatch.setattr(factory, "_libpython_dirs", lambda: ["/opt/runtime/python3.13/lib"])
+        monkeypatch.setattr(
+            factory, "_loaded_library_dirs", lambda: ["/opt/runtime/deps/lib64", "/opt/runtime/python3.13/lib"]
+        )
+
+        assert factory._library_search_dirs() == ["/opt/runtime/python3.13/lib", "/opt/runtime/deps/lib64"]
+
+    def test_every_library_dir_reaches_the_child(self, tmp_path, monkeypatch):
+        # The runtime's private search path covers libpython AND libffi; a child
+        # that gets only libpython's directory starts, then fails importing ctypes.
+        python_lib, deps_lib = str(tmp_path / "python-lib"), str(tmp_path / "deps-lib")
+        fake = _write_script(
+            tmp_path / "runtime" / "bin" / "real" / "python3.13",
+            f'case ":$LD_LIBRARY_PATH:" in *":{python_lib}:"*) ;; *) echo "$0: {LOADER_ERROR}" >&2; exit 127;; esac\n'
+            f'case ":$LD_LIBRARY_PATH:" in *":{deps_lib}:"*) exec "{sys.executable}" "$@";; esac\n'
+            'case "$*" in *ctypes*) echo "ImportError: libffi.so.6: cannot open shared object file" >&2; exit 1;; esac\n'
+            f'exec "{sys.executable}" "$@"\n',
+        )
+        monkeypatch.setattr(sys, "executable", fake)
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+        monkeypatch.setattr(factory.shutil, "which", lambda name: None)
+
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [python_lib])
+        assert factory._subprocess_interpreter() == (fake, {}), "a libpython-only path must fail the probe"
+
+        factory._subprocess_interpreter_choice = None
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [python_lib, deps_lib])
+        assert factory._subprocess_interpreter() == (fake, {"LD_LIBRARY_PATH": python_lib + os.pathsep + deps_lib})
+
+
 class TestServersStartThroughTheChosenInterpreter:
     """End to end: a real MCP server starts when sys.executable cannot start alone."""
 
@@ -140,7 +196,7 @@ class TestServersStartThroughTheChosenInterpreter:
         library_dir = str(tmp_path / "runtime" / "lib")
         fake = _needs_library_dir(tmp_path, library_dir)
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [library_dir])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [library_dir])
 
         command = factory._resolve_mcp_command("eks-mcp-server")
 
@@ -154,7 +210,7 @@ class TestServersStartThroughTheChosenInterpreter:
         library_dir = str(tmp_path / "runtime" / "lib")
         fake = _needs_library_dir(tmp_path, library_dir)
         monkeypatch.setattr(sys, "executable", fake)
-        monkeypatch.setattr(factory, "_libpython_dirs", lambda: [library_dir])
+        monkeypatch.setattr(factory, "_library_search_dirs", lambda: [library_dir])
         monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
         monkeypatch.setenv("AWS_REGION", "us-west-2")
         monkeypatch.setenv("TMPDIR", str(tmp_path))
