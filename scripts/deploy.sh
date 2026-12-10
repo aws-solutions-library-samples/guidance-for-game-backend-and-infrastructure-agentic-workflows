@@ -189,6 +189,15 @@ echo ""
 # Step 1: Deploy base infrastructure
 echo "📦 Step 1: Deploying base infrastructure..."
 
+# CostReportSnapshotTable encrypts with the AWS managed key alias/aws/dynamodb,
+# which KMS creates lazily on first use. In a Region where the account has never
+# used DynamoDB, the table creation itself creates the key and DynamoDB's KMS
+# validation can run before the new key is visible, so the base stack rolls back
+# (#842). Create the key and wait for it here, before the stack. The pre-warm is
+# best effort: it warns and continues, so a deployer without kms:DescribeKey
+# deploys as it did before.
+AWS_REGION="$AWS_REGION" bash "$SCRIPT_DIR/infrastructure/ensure-dynamodb-kms-key.sh"
+
 # Source Control Connector: source the READ-credential secret ARN and (optional)
 # audit log-group name from the environment or backend/.env.local so the base
 # stack can apply the scoped read-credential grant (and, once available, provision
