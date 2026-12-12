@@ -32,12 +32,48 @@ if ! command -v jq &> /dev/null; then
     echo "   ✅ jq installed"
 fi
 
-AWS_REGION=$(aws configure get region || echo "us-west-2")
+# Region precedence matches scripts/deploy.sh and the infrastructure helpers: an
+# exported AWS_REGION first, then AWS_DEFAULT_REGION, then the profile's
+# configured Region, then the project default. `aws configure get region` reads
+# only the config file, so it must never overwrite an exported Region (#854).
+# `|| true` keeps `set -e` from ending the run when no profile Region is set;
+# the second line then supplies the default for an empty answer either way.
+AWS_REGION="${AWS_REGION:-${AWS_DEFAULT_REGION:-$(aws configure get region 2>/dev/null || true)}}"
+AWS_REGION="${AWS_REGION:-us-west-2}"
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 echo "📋 Tearing down from AWS Account: $AWS_ACCOUNT_ID"
 echo "📋 Region: $AWS_REGION"
 echo ""
+
+# The deployment state records the Region its AgentCore resources live in, and
+# Step 4 deletes those from the state file whatever $AWS_REGION is. A Region that
+# disagrees with the state would therefore tear down a mixture of two Regions and
+# leave the recorded deployment's stacks running (#854). Stop before any deletion.
+AGENTCORE_STATE_FILE="backend/.bedrock_agentcore.yaml"
+DEPLOYMENT_STATE_FOUND=false
+if [ -f "$AGENTCORE_STATE_FILE" ]; then
+    DEPLOYMENT_STATE_FOUND=true
+    if ! command -v yq &> /dev/null; then
+        echo "❌ yq not found, and it is required to read $AGENTCORE_STATE_FILE"
+        echo "   Install: https://github.com/mikefarah/yq#install"
+        exit 1
+    fi
+    STATE_RUNTIME_ARN=$(yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' "$AGENTCORE_STATE_FILE" 2>/dev/null || echo "")
+    STATE_REGION=$(echo "$STATE_RUNTIME_ARN" | awk -F: '/^arn:/ { print $4 }')
+    if [ -n "$STATE_REGION" ] && [ "$STATE_REGION" != "$AWS_REGION" ]; then
+        echo "❌ Region mismatch - nothing was deleted"
+        echo "   $AGENTCORE_STATE_FILE records a deployment in $STATE_REGION"
+        echo "   This teardown resolved $AWS_REGION"
+        echo ""
+        echo "   Tearing down $AWS_REGION would delete the AgentCore resources named"
+        echo "   in the state file and leave the $STATE_REGION stacks deployed."
+        echo ""
+        echo "   Re-run against the deployed Region:"
+        echo "     AWS_REGION=$STATE_REGION bash scripts/teardown.sh"
+        exit 1
+    fi
+fi
 
 # Check for --yes flag
 AUTO_CONFIRM=false
@@ -54,6 +90,11 @@ if [ "$AUTO_CONFIRM" = false ]; then
         exit 0
     fi
 fi
+
+# Which stacks were really found, so the closing summary cannot report a partial
+# teardown as a complete one (#854).
+DELETED_STACKS=()
+MISSING_STACKS=()
 
 # Step 0: Delete security infrastructure first (WAF is attached to frontend ALB)
 echo ""
@@ -106,8 +147,10 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-security --re
   echo "⏳ Waiting for security stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-security --region $AWS_REGION
   echo "✅ Security infrastructure deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-security")
 else
   echo "⚠️  Security stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-security")
 fi
 
 # Step 1: Delete observability CloudFormation stack
@@ -118,19 +161,21 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-observability
   echo "⏳ Waiting for observability stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-observability --region $AWS_REGION
   echo "✅ Observability stack deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-observability")
 else
   echo "⚠️  Observability stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-observability")
 fi
 
 # Step 1.5: Delete Knowledge Bases
 echo ""
 echo "🗑️  Step 1.5: Deleting Knowledge Bases..."
-bash scripts/infrastructure/teardown-kb.sh --yes
+AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-kb.sh --yes
 
 # Step 1.6: Delete Bedrock Managed Prompts
 echo ""
 echo "🗑️  Step 1.6: Deleting Bedrock Managed Prompts..."
-bash scripts/infrastructure/teardown-prompts.sh
+AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-prompts.sh
 
 # Step 2: Delete frontend CloudFormation stack
 echo ""
@@ -140,8 +185,10 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-frontend --re
   echo "⏳ Waiting for frontend stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-frontend --region $AWS_REGION
   echo "✅ Frontend deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-frontend")
 else
   echo "⚠️  Frontend stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-frontend")
 fi
 
 # Step 3: Clean up legacy EKS MCP infrastructure (if any)
@@ -156,8 +203,10 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-guardrails --
   echo "⏳ Waiting for guardrails stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-guardrails --region $AWS_REGION
   echo "✅ Guardrails deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-guardrails")
 else
   echo "⚠️  Guardrails stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-guardrails")
 fi
 
 # Step 4: Delete AgentCore Runtime and Memory
@@ -272,8 +321,10 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-infrastructur
   echo "⏳ Waiting for base infrastructure deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-infrastructure --region $AWS_REGION
   echo "✅ Base infrastructure deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-infrastructure")
 else
   echo "⚠️  Infrastructure stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-infrastructure")
 fi
 
 # Step 5c: Delete Solution ID tracking stack
@@ -283,8 +334,10 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-solution-trac
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-solution-tracking --region $AWS_REGION
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-solution-tracking --region $AWS_REGION
   echo "✅ Solution tracking stack deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-solution-tracking")
 else
   echo "ℹ️  Solution tracking stack not found (already deleted or never deployed)"
+  MISSING_STACKS+=("${PROJECT_NAME}-solution-tracking")
 fi
 
 # Step 6: Clean up downloaded KB documentation
@@ -301,8 +354,30 @@ fi
 
 echo ""
 echo "========================================="
-echo "🎉 Game Agent teardown completed successfully!"
-echo "   All AWS resources have been cleaned up."
+TEARDOWN_INCOMPLETE=false
+if [ ${#DELETED_STACKS[@]} -gt 0 ]; then
+    echo "🎉 Game Agent teardown completed successfully!"
+    echo "   Stacks deleted: ${DELETED_STACKS[*]}"
+    if [ ${#MISSING_STACKS[@]} -gt 0 ]; then
+        echo "   Stacks not found: ${MISSING_STACKS[*]}"
+    fi
+elif [ "$DEPLOYMENT_STATE_FOUND" = true ]; then
+    # A deployment state existed, so Step 4 tore down the AgentCore resources it
+    # recorded, yet not one stack matched. That is a partial teardown and must
+    # not read as a complete one (#854).
+    TEARDOWN_INCOMPLETE=true
+    echo "⚠️  Game Agent teardown is incomplete!"
+    echo "   No Game Agent stack was found in $AWS_REGION."
+    echo "   Stacks not found: ${MISSING_STACKS[*]}"
+    echo "   A deployment state file was present, so the AgentCore resources it"
+    echo "   recorded were torn down."
+    echo ""
+    echo "   If the stacks were deployed to another Region, tear that Region down too:"
+    echo "     AWS_REGION=<deployment region> bash scripts/teardown.sh"
+else
+    echo "ℹ️  Nothing to tear down: no Game Agent stack was found in $AWS_REGION"
+    echo "   and there was no deployment state file."
+fi
 echo ""
 
 # IMPORTANT: Preserve account-wide observability resources
@@ -320,4 +395,8 @@ echo ""
 echo "These are shared resources that may be used by other applications."
 echo "They will continue to function for other deployments in this account."
 echo ""
+if [ "$TEARDOWN_INCOMPLETE" = true ]; then
+    echo "⚠️  Teardown incomplete - review the summary above"
+    exit 1
+fi
 echo "✅ Teardown complete (application-specific resources deleted)"
