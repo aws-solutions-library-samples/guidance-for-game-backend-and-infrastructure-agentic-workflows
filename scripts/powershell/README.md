@@ -40,7 +40,7 @@ PowerShell module for deploying and managing Game Agent on AWS.
   # Windows
   powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
   ```
-- **Node.js 18+** - [Download](https://nodejs.org/)
+- **Node.js 24.x**, matching frontend CI - [Download](https://nodejs.org/)
 
 ### For Testing
 

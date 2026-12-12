@@ -126,19 +126,15 @@ The following table provides a sample cost breakdown for deploying this Guidance
 
 ### Optional operations control plane (E1)
 
-The optional E1 operations control plane is **default-disabled and adds no
-incremental cost** to the numbers above. Nothing in the table changes unless an
-owner explicitly enables operations. When enabled, E1 deploys the accepted
-synchronous, read-only GameLift observation design
-([ADR 0005](docs/adr/0005-persist-operations-and-recover-workflows.md)): an
-API Gateway HTTP API route, request-scoped compute (modelled as AWS Lambda,
-x86, 512 MB), an Amazon DynamoDB on-demand table (with PITR) for operation
-state, idempotency, and the append-only ledger, an Amazon S3 bucket for
-content-addressed observation records, and CloudWatch logs, metrics, and
-alarms with X-Ray tracing. There is **no queue, worker, dead-letter queue, or
-Step Functions** in the observation path — Step Functions is deferred to the
-future approval/write workflow and is **not** part of this estimate. No
-provider-write permission is deployed.
+**E1 is a planned, read-only GameLift observation stack.** v0.1.0 ships
+operations contracts and the E0 validation harness. The E1 deployment work
+is tracked in [#428](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/428).
+The default deployment incurs $0 in E1 costs.
+
+The estimates below model the [accepted E1 design](docs/adr/0005-persist-operations-and-recover-workflows.md).
+They cover API Gateway, a request-scoped Lambda (x86, 512 MB), DynamoDB
+on-demand storage with point-in-time recovery, S3 observation records,
+CloudWatch telemetry, and X-Ray tracing.
 
 Incremental monthly cost in `us-west-2` (pricing as of **2026-09-21**, AWS
 Price List us-west-2 rates; free-tier allowances intentionally excluded):
@@ -159,12 +155,9 @@ Price List us-west-2 rates; free-tier allowances intentionally excluded):
 > cost scales linearly at ~$0.0000349 per observation request, so 1,000,000
 > requests/month is ~$34.90 variable + $1.84 fixed. DynamoDB transactional
 > writes dominate the variable cost; CloudWatch metrics and alarms dominate the
-> fixed cost. Denial-of-wallet controls: AWS Budgets on the stack's
-> cost-allocation tag, DynamoDB on-demand per-table maximum request units, HTTP
-> API stage throttling, and CloudWatch volume/error alarms. E1 rollout
-> ([#413](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/413))
-> is blocked on this reviewed cost evidence. This documents an optional design;
-> it does not assert the operations stack is deployed.
+> fixed cost. The design calls for AWS Budgets on the stack's cost-allocation
+> tag, DynamoDB per-table request limits, API stage throttling, and CloudWatch
+> volume and error alarms.
 
 ## Prerequisites
 
@@ -173,11 +166,11 @@ Price List us-west-2 rates; free-tier allowances intentionally excluded):
 | Tool | Version | Installation |
 |------|---------|--------------|
 | AWS CLI | v2+ | [Install Guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) |
-| Node.js | 18+ | [Download](https://nodejs.org/) |
+| Node.js | 24.x (matches CI) | [Download](https://nodejs.org/) |
 | uv | 0.9+ | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | yq | v4+ | [Install Guide](https://github.com/mikefarah/yq#install) |
 | jq | 1.6+ | [Install Guide](https://jqlang.github.io/jq/download/) |
-| python3 | 3.8+ | [Download](https://www.python.org/downloads/) |
+| python3 | 3.8+ for deployment scripts, 3.13.9+ in the 3.13 series for backend development and contributor tests | [Download](https://www.python.org/downloads/) |
 | Docker | Latest (optional) | [Install Guide](https://docs.docker.com/get-docker/) |
 
 Python 3.13 and the AgentCore CLI are automatically installed by `uv` during setup, but `uv` does not place a `python3` on `PATH`; the deployment scripts call `python3` directly to parse AWS CLI responses, so a standalone Python 3 is required. Docker is only required for building and deploying the frontend container image; frontend deployment steps are skipped if Docker is not available.
@@ -248,6 +241,9 @@ aws sts get-caller-identity  # Verify credentials work
 # Create environment configuration
 cp ui/.env.local.example ui/.env.local
 
+# Select the Region for the Bash deployment
+export AWS_REGION=us-west-2
+
 # Deploy all infrastructure (8 automated steps)
 ./deploy-all.sh
 # Optional: override AWS profile (can also be set in ui/.env.local)
@@ -277,43 +273,56 @@ By default this repository's deployment scripts make no account-wide Transaction
 
 ## Local Development
 
+From a clean checkout on macOS or Linux, use Node.js 24.x and uv. The
+following commands install the locked dependencies and run the repository
+script, backend, and frontend unit tests. These suites run without an AWS
+deployment or running services. Activating the backend environment puts its
+Python 3.13 interpreter on `PATH` for the repository script tests.
+
 ```bash
-# Install backend dependencies
-cd backend && uv sync && cd ..
-
-# Create environment configuration (if not already done)
-cp ui/.env.local.example ui/.env.local
-
-# Start both backend (port 8080) and frontend (port 3000)
-./dev-start.sh
-
-# Access the UI at http://localhost:3000
-
-# Stop all services
-./dev-stop.sh
+(cd backend && uv sync --locked)
+source backend/.venv/bin/activate
+(cd ui && npm ci)
+./test-unit.sh
 ```
 
-In local development mode:
+For local chat, configure AWS credentials with access to Bedrock and the
+provider APIs you intend to query. From the repository root, create the
+local settings file on first setup.
 
-- AgentCore Runtime runs locally with all specialist agents
-- MCP servers run embedded via stdio transport
-- Frontend connects directly to the local backend (no Cognito auth by default)
-- AWS service access (GameLift, EKS, Cost Explorer) uses your local AWS credentials
+```bash
+test -f ui/.env.local || cp ui/.env.local.example ui/.env.local
+```
+
+Set `AWS_PROFILE` and `AWS_REGION` in `ui/.env.local` for your local
+session. With ports 8080 and 3000 free, start both services and check them.
+
+```bash
+./dev-start.sh
+curl --fail http://127.0.0.1:8080/ping
+curl --fail http://127.0.0.1:3000/api/health
+```
+
+Open `http://127.0.0.1:3000` to chat. The health endpoints check that the
+servers respond. A chat request also exercises your AWS credentials and model
+access. Run `./dev-stop.sh` from the repository root to stop the local services.
 
 ### Backend Only
 
+After installing dependencies and configuring the local profile, run the
+backend on loopback with the same process-scoped local identity settings as
+the Bash development launcher.
+
 ```bash
 cd backend
-uv sync
-source .venv/bin/activate
-python src/agentcore_main.py
+GBAW_HOSTED_RUNTIME=false GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true uv run python src/agentcore_main.py
 ```
 
 ### Frontend Only
 
 ```bash
 cd ui
-npm install
+npm ci
 npm run dev
 ```
 
@@ -353,7 +362,7 @@ When the answer is quantitative — a change over time or a comparison across fl
 
 ### Authentication
 
-- **Development mode** (`NEXT_PUBLIC_SKIP_AUTH=true`): No authentication required (default in `.env.local`)
+- **Local development.** The example enables `NEXT_PUBLIC_SKIP_AUTH=true` for the development frontend. The Bash launcher also sets `GBAW_HOSTED_RUNTIME=false` and `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true` for its loopback backend.
 - **Production mode** (`NEXT_PUBLIC_SKIP_AUTH=false`): Cognito authentication enforced; users must be in the `admin` or `users` group
 
 ## MCP Integration
@@ -416,6 +425,9 @@ The project includes unit, integration, end-to-end, and AI evaluation tests.
 
 ### Quick Start
 
+Complete the [local development setup](#local-development) first. In a new
+shell, run `source backend/.venv/bin/activate` from the repository root.
+
 ```bash
 # Unit tests only (no deployment or running services needed)
 ./test-unit.sh
@@ -428,7 +440,7 @@ The project includes unit, integration, end-to-end, and AI evaluation tests.
 
 | Command | Description | Requirements |
 |---------|-------------|--------------|
-| `./test-unit.sh` | Backend + frontend unit tests | None |
+| `./test-unit.sh` | Repository script, backend, and frontend unit tests | Activated backend environment and UI dependencies installed with `npm ci` |
 | `./test-local.sh` | Unit tests plus the `@localhost` Playwright UI specs | Playwright browsers, and `ui/.env.local` (from `scripts/dev/start.sh` or `ui/.env.local.example`) or `NEXT_PUBLIC_SKIP_AUTH=true`; reuses or starts the local frontend, no backend needed |
 | `./test-cloud.sh` | Cloud integration tests | Deployed stack |
 | `./test-e2e.sh` | End-to-end browser tests | Running services |
@@ -543,13 +555,10 @@ This solution implements defense-in-depth security controls across all layers:
 
 ## Cleanup
 
-To remove all deployed resources:
-
-```bash
-AWS_PROFILE=<your-profile> ./teardown-all.sh
-```
-
-The teardown script is idempotent and removes resources in reverse deployment order.
+Before running `./teardown-all.sh`, confirm the account and the configured
+profile Region match the deployment. The v0.1.0 Bash teardown can select a
+different Region from deployment and report success after partial cleanup.
+Follow the [deployment guide's teardown checks](docs/DEPLOYMENT_GUIDE.md#teardown).
 
 ## Contributing
 
