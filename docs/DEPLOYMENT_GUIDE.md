@@ -11,7 +11,7 @@ Before you begin, ensure you have the following installed and configured:
 | Tool | Version | Installation |
 |------|---------|--------------|
 | **AWS CLI** | v2+ | [Install Guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) |
-| **Node.js** | 18+ | [Download](https://nodejs.org/) |
+| **Node.js** | 24.x (matches CI) | [Download](https://nodejs.org/) |
 | **UV** | 0.9+ | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
 | **Docker** | Latest | [Install Guide](https://docs.docker.com/get-docker/) |
 | **yq** | v4+ | [Install Guide](https://github.com/mikefarah/yq#install) |
@@ -91,7 +91,10 @@ aws sts get-caller-identity
 
 ### Step 2: Set Your Region
 
-Game Agent defaults to `us-west-2`. To deploy to a different region:
+The Bash deploy script uses the exported `AWS_REGION` and defaults to
+`us-west-2` when it is unset or empty. Set it in the shell that runs
+`./deploy-all.sh`. On PowerShell, pass the deployment Region to
+`Deploy-GameAgent -Region`.
 
 ```bash
 export AWS_REGION=your-preferred-region
@@ -109,8 +112,10 @@ export AWS_REGION=your-preferred-region
 cp ui/.env.local.example ui/.env.local
 ```
 
-Edit `ui/.env.local` if you need to customize:
-- `AWS_REGION`: Your deployment region
+Edit `ui/.env.local` to customize these settings.
+
+- `AWS_PROFILE`: Profile used by the Bash deploy script when the shell has no `AWS_PROFILE`.
+- `AWS_REGION`: Region for the local application. For Bash deployment, export the Region in the shell as shown in Step 2.
 - `GBAW_ORCHESTRATOR_MODEL_ID`: Orchestrator model or inference profile (commented out; default from `model_settings.py`: Claude Haiku 5.5)
 - `GBAW_SPECIALIST_MODEL_ID`: GameLift, EKS, and Cost model or inference profile (commented out; default from `model_settings.py`: Claude Sonnet 5.5)
 - `GBAW_TENANT_ID`: Trusted tenant binding for this deployment (default: `default-tenant`)
@@ -878,15 +883,25 @@ PowerShell Step 3 — Delete (explicit, opt-in). Nothing is deleted until you ru
 
 ## Teardown
 
-To remove all deployed resources:
+**v0.1.0 Bash teardown uses the active AWS profile's configured Region.**
+It can report success after a partial teardown if that Region differs from
+the deployed Region. Select the profile used for the deployment and export
+the actual deployment Region so the teardown helpers also receive it. Verify
+the account with `aws sts get-caller-identity` before confirming deletion.
 
 ```bash
-./teardown-all.sh
-# Optional: override AWS profile
-# AWS_PROFILE=<your-profile> ./teardown-all.sh
+export AWS_PROFILE=default   # replace with the deployment profile
+export AWS_REGION=us-west-2  # replace with the deployed Region
+if aws sts get-caller-identity && [ "$(aws configure get region --profile "$AWS_PROFILE")" = "$AWS_REGION" ]; then
+    ./teardown-all.sh
+else
+    echo "Check the deployment profile, credentials, and configured Region before teardown."
+fi
 ```
 
-This removes all CloudFormation stacks, the AgentCore Runtime, and associated resources.
+After teardown, verify the deployment's stacks and AgentCore resources in that
+account and Region. The v0.1.0 behavior is tracked in [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854).
+The proposal for shared Region precedence is [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
 
 **Warning**: This action is irreversible. All data in Knowledge Bases will be deleted.
 
@@ -944,13 +959,10 @@ Approximate monthly costs at minimal usage (development/demo) in `us-west-2`:
 
 ### Optional operations control plane (E1)
 
-The optional E1 operations control plane is **default-disabled** and adds
-**$0.00** incremental cost. It creates no HTTP API route, compute, table,
-bucket, metric, or alarm unless an owner explicitly enables operations. When
-enabled, it deploys the accepted synchronous, read-only GameLift observation
-design ([ADR 0005](adr/0005-persist-operations-and-recover-workflows.md)) with
-**no queue, worker, dead-letter queue, or Step Functions** in the observation
-path and no provider-write permission.
+**E1 is a planned stack.** The v0.1.0 deployment incurs **$0.00** in E1 costs.
+The estimates below model the synchronous, read-only GameLift observation
+design in [ADR 0005](adr/0005-persist-operations-and-recover-workflows.md).
+Track availability of the optional observation stack in [#428](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/428).
 
 Incremental monthly cost in `us-west-2` (pricing as of **2026-09-21**;
 free-tier allowances excluded):
@@ -961,7 +973,7 @@ free-tier allowances excluded):
 | Enabled, idle | $1.65 | $0.00 | **$1.65** |
 | Enabled, 100,000 observations/mo | $1.84 | $3.49 | **$5.33** |
 
-Enabled resources and their charge basis:
+Resources included in the estimate
 
 | Service | Basis | Notes |
 | --- | --- | --- |
@@ -977,12 +989,9 @@ Enabled resources and their charge basis:
 All rates, source URLs, and assumptions live in
 [`docs/operations-cost-model.json`](operations-cost-model.json) and are
 recomputed by `backend/tests/unit/test_operations_cost_model_unit.py` so these
-tables cannot drift. **Denial-of-wallet controls:** create an AWS Budget on the
-optional stack's cost-allocation tag; set DynamoDB on-demand per-table maximum
-read/write request units; enable HTTP API stage throttling; and alarm on
-request count and error/timeout rate. Disable by setting operations mode to
-`disabled` and removing the optional stack. E1 rollout (#413) is blocked on this
-reviewed cost evidence.
+tables cannot drift. The design calls for an AWS Budget on the stack's
+cost-allocation tag, DynamoDB per-table request limits, HTTP API stage
+throttling, and alarms on request count, errors, and timeouts.
 
 ### Cost Optimization Tips
 
@@ -1004,7 +1013,7 @@ The profile names track the current model generation (`GameAgent-Orchestrator-Cl
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `AWS_REGION` | No | us-west-2 | AWS deployment region |
+| `AWS_REGION` | No | us-west-2 | Export in the shell for Bash deployment. In `ui/.env.local`, selects the local application's Region. |
 | `AWS_PROFILE` | No | default | AWS credentials profile |
 | `GBAW_ORCHESTRATOR_MODEL_ID` | No | `global.anthropic.claude-haiku-5-5` | Orchestrator model/profile |
 | `GBAW_SPECIALIST_MODEL_ID` | No | `global.anthropic.claude-sonnet-5-5` | All specialist models/profiles |

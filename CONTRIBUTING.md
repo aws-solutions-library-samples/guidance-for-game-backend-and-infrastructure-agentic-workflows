@@ -31,7 +31,7 @@ To send us a pull request, please:
 1. Fork the repository.
 2. Modify the source; please focus on the specific change you are contributing. If you also reformat all the code, it will be hard for us to focus on your change.
 3. Follow the [public content rules](docs/PUBLIC_CONTENT.md) and use synthetic identifiers and data in examples, tests, and logs.
-4. Ensure local tests pass.
+4. Follow the [clean-checkout setup and first unit run](README.md#local-development). Run the focused tests for your change and make sure `./test-unit.sh` passes before submitting.
 5. Commit to your fork using clear commit messages.
 6. Send us a pull request, answering any default questions in the pull request interface.
 7. Pay attention to any automated CI failures reported in the pull request, and stay involved in the conversation.
