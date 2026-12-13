@@ -349,3 +349,26 @@ jobs:
         $config.Output.Verbosity = 'Detailed'
         $config.Should.ErrorAction = 'Stop'
         Invoke-Pester -Configuration $config
+
+  commit-identity:
+    # A squash merge credits every other commit author on the branch with a
+    # Co-authored-by trailer, so one commit made as a placeholder identity such
+    # as someone@local reaches main permanently. Check the branch's own commits
+    # on pull requests, the exact commit the merge queue lands on main, and pushes
+    # to main. A metadata ruleset on main is not evaluated for merge-queue
+    # merges, so this job is the guard on that path.
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The whole range must be present locally, not only the merge ref.
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Check commit author, committer and co-author identities
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || github.event.after || github.sha }}
+      run: python3 scripts/check_commit_identity.py --base "$BASE_SHA" --head "$HEAD_SHA"
