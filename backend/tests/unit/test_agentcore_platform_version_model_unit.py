@@ -72,6 +72,10 @@ def _synthetic_runtime():
             "capacityProviderArn": "arn:aws:bedrock-agentcore:us-west-2:123456789012:capacity-provider/example"
         },
         "allowedPorts": [{"port": 8080}, {"portRange": {"from": 9000, "to": 9010}}],
+        "hooksConfiguration": {"build": {"warmup": {"action": {"httpPost": {"path": "/ping", "port": 8080}}}}},
+        "resourceConfigurations": [{"minimumMemoryInMiB": 4096}],
+        "cpuConfigurations": [{"architecture": "ARM64"}],
+        "workloadIdentityTemplateArn": "arn:aws:iam::123456789012:workload-identity-template/example-template",
     }
 
 
