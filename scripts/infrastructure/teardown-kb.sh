@@ -16,7 +16,15 @@ echo ""
 # record each stack outcome where it can read it: "deleted", "missing" or
 # "unknown". An unset TEARDOWN_OUTCOME_FILE means a standalone run - nothing is
 # written and nothing else changes.
+# Stacks this run could not confirm deleted, so a standalone run ends on an
+# incomplete summary and a non-zero exit instead of "All Knowledge Bases torn
+# down!".
+KB_UNCONFIRMED=()
+
 record_stack_outcome() {
+  if [ "$1" = "unknown" ]; then
+    KB_UNCONFIRMED+=("$2")
+  fi
   if [ -n "${TEARDOWN_OUTCOME_FILE:-}" ]; then
     printf '%s %s\n' "$1" "$2" >> "$TEARDOWN_OUTCOME_FILE"
   fi
@@ -110,4 +118,10 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 echo ""
+if [ ${#KB_UNCONFIRMED[@]} -gt 0 ]; then
+  echo "⚠️  Knowledge Base teardown is incomplete!"
+  echo "   Stacks not confirmed deleted: ${KB_UNCONFIRMED[*]}"
+  echo "   Fix the cause and re-run the teardown."
+  exit 1
+fi
 echo "✅ All Knowledge Bases torn down!"

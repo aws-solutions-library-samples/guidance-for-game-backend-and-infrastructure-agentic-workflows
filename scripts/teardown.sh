@@ -126,7 +126,9 @@ AGENTCORE_STATE_KEPT=false
 # stack outcomes in this file for the closing summary to read.
 TEARDOWN_OUTCOME_FILE=$(mktemp)
 export TEARDOWN_OUTCOME_FILE
-trap 'rm -f "$TEARDOWN_OUTCOME_FILE"' EXIT
+# The orphan listings' stderr, kept so a failed listing can name its cause.
+AGENTCORE_LIST_ERR=$(mktemp)
+trap 'rm -f "$TEARDOWN_OUTCOME_FILE" "$AGENTCORE_LIST_ERR"' EXIT
 
 # Looks up one CloudFormation stack and sets STACK_STATE to present, absent or
 # unknown. A stack counts as absent only on CloudFormation's explicit
@@ -196,6 +198,21 @@ delete_agentcore_resource() {
     UNKNOWN_AGENTCORE+=("$label")
     echo "❌ Could not delete $label - it may still exist"
     [ -n "$output" ] && echo "   ${output%%$'\n'*}"
+    return 0
+}
+
+# Prints the first line of a captured CLI error, indented under the message it
+# explains, the way the lookups report theirs.
+print_first_line() {
+    local first_line=""
+    if [ -s "$1" ]; then
+        # read answers non-zero on a last line without a newline; set -e must
+        # not end the teardown over it.
+        IFS= read -r first_line < "$1" || true
+    fi
+    if [ -n "$first_line" ]; then
+        echo "   $first_line"
+    fi
     return 0
 }
 
@@ -291,7 +308,12 @@ fi
 # Step 1.5: Delete Knowledge Bases
 echo ""
 echo "🗑️  Step 1.5: Deleting Knowledge Bases..."
-AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-kb.sh --yes
+# The helper exits non-zero when a stack could not be confirmed deleted. Its
+# outcomes reach the summary through TEARDOWN_OUTCOME_FILE, so keep going with
+# the rest of the teardown rather than letting set -e stop it here, and count a
+# failed helper as an incomplete run in case it recorded nothing.
+KB_HELPER_STATUS=0
+AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-kb.sh --yes || KB_HELPER_STATUS=$?
 
 # Step 1.6: Delete Bedrock Managed Prompts
 echo ""
@@ -428,7 +450,7 @@ echo "🔍 Checking for orphaned AgentCore resources..."
 if ORPHAN_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes \
         --region "$AWS_REGION" \
         --query 'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`) && status != `DELETING`].agentRuntimeId' \
-        --output text 2>/dev/null); then
+        --output text 2>"$AGENTCORE_LIST_ERR"); then
     for ORPHAN_ID in $ORPHAN_RUNTIMES; do
         # Step 4 already reported this runtime's unconfirmed deletion.
         [ "$ORPHAN_ID" = "${RUNTIME_ID:-}" ] && [ "$AGENTCORE_OUTCOME" = "unknown" ] && continue
@@ -439,13 +461,14 @@ if ORPHAN_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes \
 else
     UNCHECKED_ORPHANS+=("runtimes")
     echo "❌ Could not list AgentCore runtimes, so orphaned runtimes were not checked"
+    print_first_line "$AGENTCORE_LIST_ERR"
 fi
 
 # Clean up orphaned memories
 if ORPHAN_MEMORIES=$(aws bedrock-agentcore-control list-memories \
         --region "$AWS_REGION" \
         --query 'memories[?starts_with(id, `gameagent`) && status != `DELETING`].id' \
-        --output text 2>/dev/null); then
+        --output text 2>"$AGENTCORE_LIST_ERR"); then
     if [ -n "$ORPHAN_MEMORIES" ]; then
         for ORPHAN_ID in $ORPHAN_MEMORIES; do
             # Step 4 already reported this Memory's failed deletion.
@@ -460,6 +483,7 @@ if ORPHAN_MEMORIES=$(aws bedrock-agentcore-control list-memories \
 else
     UNCHECKED_ORPHANS+=("memories")
     echo "❌ Could not list AgentCore memories, so orphaned memories were not checked"
+    print_first_line "$AGENTCORE_LIST_ERR"
 fi
 
 cd ..
@@ -522,7 +546,8 @@ echo ""
 echo "========================================="
 TEARDOWN_INCOMPLETE=false
 if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ] \
-        || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ] || [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
+        || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ] || [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ] \
+        || [ "$KB_HELPER_STATUS" -ne 0 ]; then
     # A resource whose state could not be established is still billing, so this
     # run is incomplete however much else succeeded.
     TEARDOWN_INCOMPLETE=true
@@ -542,6 +567,9 @@ if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ] \
         for resource in "${UNKNOWN_AGENTCORE[@]}"; do
             echo "     - $resource"
         done
+    fi
+    if [ "$KB_HELPER_STATUS" -ne 0 ]; then
+        echo "   Knowledge Base helper: exited with status $KB_HELPER_STATUS (see its output above)."
     fi
     if [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
         for kind in "${UNCHECKED_ORPHANS[@]}"; do

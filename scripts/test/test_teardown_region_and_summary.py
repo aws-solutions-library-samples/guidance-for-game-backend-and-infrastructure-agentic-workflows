@@ -136,13 +136,19 @@ case "$1 $2" in
                 ;;
         esac
         ;;
-    "bedrock-agentcore-control list-agent-runtimes")
-        [ "${{STUB_LIST_EXIT:-0}}" = "0" ] || exit "$STUB_LIST_EXIT"
-        printf '%s\\n' "$STUB_ORPHAN_RUNTIMES"
-        ;;
-    "bedrock-agentcore-control list-memories")
-        [ "${{STUB_LIST_EXIT:-0}}" = "0" ] || exit "$STUB_LIST_EXIT"
-        printf '%s\\n' "$STUB_ORPHAN_MEMORIES"
+    "bedrock-agentcore-control list-agent-runtimes"|"bedrock-agentcore-control list-memories")
+        if [ "${{STUB_LIST_EXIT:-0}}" != "0" ]; then
+            case "$2" in
+                list-memories) operation=ListMemories ;;
+                *) operation=ListAgentRuntimes ;;
+            esac
+            printf '%s\\n' "An error occurred (AccessDeniedException) when calling the $operation operation: User: arn:aws:iam::{ACCOUNT_ID}:role/teardown is not authorized to perform: bedrock-agentcore:$operation" >&2
+            exit "$STUB_LIST_EXIT"
+        fi
+        case "$2" in
+            list-memories) printf '%s\\n' "$STUB_ORPHAN_MEMORIES" ;;
+            *) printf '%s\\n' "$STUB_ORPHAN_RUNTIMES" ;;
+        esac
         ;;
     "bedrock-agentcore-control delete-memory"|"bedrock-agentcore-control delete-agent-runtime")
         case "$2" in
@@ -296,6 +302,7 @@ class _TeardownTestCase(unittest.TestCase):
         list_exit: str = "0",
         wait_fail_stacks: tuple[str, ...] = (),
         recheck: str = "gone",
+        kb_helper_only: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         for name in ("AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"):
@@ -329,8 +336,11 @@ class _TeardownTestCase(unittest.TestCase):
             env["AWS_REGION"] = region
         if default_region is not None:
             env["AWS_DEFAULT_REGION"] = default_region
+        # kb_helper_only runs the Knowledge Base helper on its own, as an operator
+        # can, with no parent outcome file.
+        command = ["bash", str(self.kb_helper if kb_helper_only else self.script), "--yes"]
         return subprocess.run(
-            ["bash", str(self.script), "--yes"],
+            command,
             cwd=self.tree,
             env=env,
             capture_output=True,
@@ -831,6 +841,9 @@ class TeardownOrphanSweepTests(_TeardownTestCase):
         self.assertIn("Orphaned AgentCore runtimes could not be listed", result.stdout)
         self.assertIn("Orphaned AgentCore memories could not be listed", result.stdout)
         self.assertNotIn("No orphaned memories found", result.stdout)
+        # Each failed listing names its cause, as the other failure paths do.
+        self.assertIn("when calling the ListAgentRuntimes operation", result.stdout)
+        self.assertIn("when calling the ListMemories operation", result.stdout)
 
     def test_the_orphan_queries_skip_resources_already_deleting(self) -> None:
         self.run_teardown(region="us-west-2", existing_stacks=ALL_STACKS)
@@ -857,6 +870,11 @@ class TeardownKnowledgeBaseRecheckTests(_TeardownTestCase):
     def test_a_throttled_recheck_is_not_recorded_as_deleted(self) -> None:
         result = self.run_failed_wait("throttled")
 
+        # The parent carries on past the helper's non-zero exit: later steps
+        # still run and the summary names the helper's status.
+        self.assertIn("Knowledge Base helper: exited with status 1", result.stdout)
+        self.assertIn("Step 6: Cleaning up downloaded documentation", result.stdout)
+
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(SUCCESS, result.stdout)
         self.assertNotIn("KB torn down (verified)", result.stdout)
@@ -870,6 +888,30 @@ class TeardownKnowledgeBaseRecheckTests(_TeardownTestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("stack deletion failed - stack still exists", result.stdout)
         self.assertIn(f"Stacks that could not be checked: {self.STACK}", result.stdout)
+
+    def test_a_standalone_helper_run_with_an_unconfirmed_stack_is_incomplete(self) -> None:
+        self.install_real_kb_helper()
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=(self.STACK,),
+            wait_fail_stacks=(self.STACK,),
+            recheck="throttled",
+            kb_helper_only=True,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Knowledge Base teardown is incomplete!", result.stdout)
+        self.assertIn(f"Stacks not confirmed deleted: {self.STACK}", result.stdout)
+        self.assertNotIn("All Knowledge Bases torn down!", result.stdout)
+
+    def test_a_standalone_helper_run_that_confirms_every_stack_succeeds(self) -> None:
+        self.install_real_kb_helper()
+        result = self.run_teardown(
+            region="us-west-2", existing_stacks=(self.STACK,), kb_helper_only=True
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("All Knowledge Bases torn down!", result.stdout)
 
     def test_a_recheck_that_answers_does_not_exist_records_the_deletion(self) -> None:
         result = self.run_failed_wait("gone")
