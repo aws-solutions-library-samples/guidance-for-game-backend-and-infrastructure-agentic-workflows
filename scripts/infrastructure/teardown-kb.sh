@@ -74,14 +74,21 @@ delete_kb_stack() {
     echo "✅ $KB_NAME KB torn down"
     record_stack_outcome deleted "$STACK_NAME"
   else
-    # Verify it's actually gone
-    if aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" &>/dev/null; then
+    # Verify it's actually gone. As with the first lookup, only CloudFormation's
+    # explicit stack-does-not-exist answer proves that: a throttled or denied
+    # re-check used to be read as a completed deletion (#869).
+    if LOOKUP=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" 2>&1); then
       echo "❌ $KB_NAME KB stack deletion failed - stack still exists!"
       record_stack_outcome unknown "$STACK_NAME"
       return 1
-    else
+    elif [[ "$LOOKUP" == *ValidationError* && "$LOOKUP" == *"does not exist"* ]]; then
       echo "✅ $KB_NAME KB torn down (verified)"
       record_stack_outcome deleted "$STACK_NAME"
+    else
+      echo "❌ Could not verify that $STACK_NAME was deleted - it was not recorded as deleted"
+      [ -n "$LOOKUP" ] && echo "   ${LOOKUP%%$'\n'*}"
+      record_stack_outcome unknown "$STACK_NAME"
+      return 1
     fi
   fi
 }
