@@ -117,6 +117,9 @@ MEMORY_OUTCOME="none"
 # AgentCore Memories and orphaned resources whose deletion failed for a reason
 # other than ResourceNotFound, so they are not known to be gone.
 UNKNOWN_AGENTCORE=()
+# Orphan listings that failed: an unchecked listing is not proof that nothing
+# was left behind, so it also makes the run incomplete.
+UNCHECKED_ORPHANS=()
 AGENTCORE_STATE_KEPT=false
 
 # The two teardown helpers run as separate processes, so they record their own
@@ -434,7 +437,8 @@ if ORPHAN_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes \
             delete-agent-runtime --agent-runtime-id "$ORPHAN_ID"
     done
 else
-    echo "⚠️  Could not list AgentCore runtimes, so orphaned runtimes were not checked"
+    UNCHECKED_ORPHANS+=("runtimes")
+    echo "❌ Could not list AgentCore runtimes, so orphaned runtimes were not checked"
 fi
 
 # Clean up orphaned memories
@@ -454,7 +458,8 @@ if ORPHAN_MEMORIES=$(aws bedrock-agentcore-control list-memories \
         echo "✅ No orphaned memories found"
     fi
 else
-    echo "⚠️  Could not list AgentCore memories, so orphaned memories were not checked"
+    UNCHECKED_ORPHANS+=("memories")
+    echo "❌ Could not list AgentCore memories, so orphaned memories were not checked"
 fi
 
 cd ..
@@ -517,7 +522,7 @@ echo ""
 echo "========================================="
 TEARDOWN_INCOMPLETE=false
 if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ] \
-        || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ]; then
+        || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ] || [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
     # A resource whose state could not be established is still billing, so this
     # run is incomplete however much else succeeded.
     TEARDOWN_INCOMPLETE=true
@@ -536,6 +541,11 @@ if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ] \
         echo "   AgentCore resources that could not be deleted:"
         for resource in "${UNKNOWN_AGENTCORE[@]}"; do
             echo "     - $resource"
+        done
+    fi
+    if [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
+        for kind in "${UNCHECKED_ORPHANS[@]}"; do
+            echo "   Orphaned AgentCore $kind could not be listed, so they were not checked."
         done
     fi
     if [ "$AGENTCORE_STATE_KEPT" = true ]; then

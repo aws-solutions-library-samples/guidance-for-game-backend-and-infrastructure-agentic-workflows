@@ -19,7 +19,8 @@ completed successfully". What is checked here:
   file and carries the failure into the exit status.
 - An AgentCore Memory or orphaned runtime/Memory counts as gone only when its
   deletion succeeds or answers ResourceNotFound; any other failure makes the
-  run incomplete, and a failed Memory deletion keeps the state file (#868).
+  run incomplete, as does an orphan listing that fails, and a failed Memory
+  deletion keeps the state file (#868).
 - After a failed Knowledge Base stack wait, only the stack-does-not-exist answer
   records the stack as deleted (#869).
 - The closing summary reports the stacks found and deleted, including the ones
@@ -820,12 +821,15 @@ class TeardownOrphanSweepTests(_TeardownTestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn(SUCCESS, result.stdout)
 
-    def test_a_failed_listing_is_reported_rather_than_read_as_no_orphans(self) -> None:
+    def test_a_failed_listing_makes_the_run_incomplete(self) -> None:
         result = self.run_teardown(region="us-west-2", existing_stacks=ALL_STACKS, list_exit="254")
 
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
         self.assertIn("orphaned runtimes were not checked", result.stdout)
         self.assertIn("orphaned memories were not checked", result.stdout)
+        self.assertIn("Orphaned AgentCore runtimes could not be listed", result.stdout)
+        self.assertIn("Orphaned AgentCore memories could not be listed", result.stdout)
         self.assertNotIn("No orphaned memories found", result.stdout)
 
     def test_the_orphan_queries_skip_resources_already_deleting(self) -> None:
