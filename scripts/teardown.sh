@@ -32,12 +32,63 @@ if ! command -v jq &> /dev/null; then
     echo "   ✅ jq installed"
 fi
 
-AWS_REGION=$(aws configure get region || echo "us-west-2")
+# Region selection is deliberately the same expression scripts/deploy.sh uses, so
+# a teardown always targets the Region a deploy with the same environment went to.
+# deploy.sh honors an exported AWS_REGION and otherwise defaults straight to
+# us-west-2: it reads neither AWS_DEFAULT_REGION nor the profile's configured
+# Region, so neither does this script. `aws configure get region` is not consulted
+# here - it sees only the config file, and it was what overwrote an exported
+# AWS_REGION (#854). scripts/test/test_teardown_region_and_summary.py runs both
+# scripts' selectors over the same environments and fails if they ever disagree.
+# Issue #862 proposes aligning both on AWS_REGION, then AWS_DEFAULT_REGION, then
+# the profile's Region, then us-west-2; that changes deploy's behavior too, so it
+# is not done here.
+AWS_REGION="${AWS_REGION:-us-west-2}"
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 
 echo "📋 Tearing down from AWS Account: $AWS_ACCOUNT_ID"
 echo "📋 Region: $AWS_REGION"
 echo ""
+
+# The deployment state records the Region its AgentCore resources live in, and
+# Step 4 deletes those from the state file whatever $AWS_REGION is. A Region that
+# disagrees with the state would therefore tear down a mixture of two Regions and
+# leave the recorded deployment's stacks running (#854). Stop before any deletion.
+AGENTCORE_STATE_FILE="backend/.bedrock_agentcore.yaml"
+DEPLOYMENT_STATE_FOUND=false
+if [ -f "$AGENTCORE_STATE_FILE" ]; then
+    DEPLOYMENT_STATE_FOUND=true
+    if ! command -v yq &> /dev/null; then
+        echo "❌ yq not found, and it is required to read $AGENTCORE_STATE_FILE"
+        echo "   Install: https://github.com/mikefarah/yq#install"
+        exit 1
+    fi
+    # `|| echo ""` used to turn a yq parse or read error into an empty Region, so
+    # the mismatch check below passed and deletions began against a state file the
+    # script could not read; Step 4 then failed on the same file afterwards. Check
+    # the exit status and stop here, before anything is deleted. yq's own message
+    # is left on stderr for the operator.
+    if ! STATE_RUNTIME_ARN=$(yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' "$AGENTCORE_STATE_FILE"); then
+        echo "❌ Could not read $AGENTCORE_STATE_FILE - nothing was deleted"
+        echo "   The file records the Region and the AgentCore resources of the"
+        echo "   deployment, so a teardown cannot safely start without it."
+        echo "   Fix or remove the file, then re-run."
+        exit 1
+    fi
+    STATE_REGION=$(echo "$STATE_RUNTIME_ARN" | awk -F: '/^arn:/ { print $4 }')
+    if [ -n "$STATE_REGION" ] && [ "$STATE_REGION" != "$AWS_REGION" ]; then
+        echo "❌ Region mismatch - nothing was deleted"
+        echo "   $AGENTCORE_STATE_FILE records a deployment in $STATE_REGION"
+        echo "   This teardown resolved $AWS_REGION"
+        echo ""
+        echo "   Tearing down $AWS_REGION would delete the AgentCore resources named"
+        echo "   in the state file and leave the $STATE_REGION stacks deployed."
+        echo ""
+        echo "   Re-run against the deployed Region:"
+        echo "     AWS_REGION=$STATE_REGION bash scripts/teardown.sh"
+        exit 1
+    fi
+fi
 
 # Check for --yes flag
 AUTO_CONFIRM=false
@@ -55,10 +106,85 @@ if [ "$AUTO_CONFIRM" = false ]; then
     fi
 fi
 
+# Which stacks were really found, so the closing summary cannot report a partial
+# teardown as a complete one (#854). UNKNOWN_STACKS holds the ones whose lookup
+# itself failed: those are not known to be gone, so the run is incomplete.
+DELETED_STACKS=()
+MISSING_STACKS=()
+UNKNOWN_STACKS=()
+AGENTCORE_OUTCOME="none"
+
+# The two teardown helpers run as separate processes, so they record their own
+# stack outcomes in this file for the closing summary to read.
+TEARDOWN_OUTCOME_FILE=$(mktemp)
+export TEARDOWN_OUTCOME_FILE
+trap 'rm -f "$TEARDOWN_OUTCOME_FILE"' EXIT
+
+# Looks up one CloudFormation stack and sets STACK_STATE to present, absent or
+# unknown. A stack counts as absent only on CloudFormation's explicit
+# stack-does-not-exist ValidationError: any other failure (AccessDenied,
+# throttling, a network error) is not proof the stack is gone, so it is reported,
+# left in place, and makes the run incomplete.
+lookup_stack() {
+    local stack_name="$1" output
+    if output=$(aws cloudformation describe-stacks \
+            --stack-name "$stack_name" --region "$AWS_REGION" 2>&1); then
+        STACK_STATE="present"
+        return 0
+    fi
+    if [[ "$output" == *ValidationError* && "$output" == *"does not exist"* ]]; then
+        STACK_STATE="absent"
+        return 0
+    fi
+    STACK_STATE="unknown"
+    UNKNOWN_STACKS+=("$stack_name")
+    echo "❌ Could not determine whether $stack_name exists - it was left in place"
+    [ -n "$output" ] && echo "   ${output%%$'\n'*}"
+    return 0
+}
+
+# Looks up one AgentCore runtime and sets RUNTIME_LOOKUP_STATE to present, gone or
+# unknown. Only an explicit ResourceNotFound answer confirms the runtime is gone;
+# any other failure leaves it unknown, with the CLI's message in
+# RUNTIME_LOOKUP_ERROR.
+lookup_agentcore_runtime() {
+    local runtime_id="$1" output
+    RUNTIME_LOOKUP_ERROR=""
+    if output=$(aws bedrock-agentcore-control get-agent-runtime \
+            --agent-runtime-id "$runtime_id" --region "$AWS_REGION" 2>&1); then
+        RUNTIME_LOOKUP_STATE="present"
+        return 0
+    fi
+    if [[ "$output" == *ResourceNotFound* ]]; then
+        RUNTIME_LOOKUP_STATE="gone"
+        return 0
+    fi
+    RUNTIME_LOOKUP_STATE="unknown"
+    RUNTIME_LOOKUP_ERROR="${output%%$'\n'*}"
+    return 0
+}
+
+# Folds the stack outcomes the helpers recorded into this script's own lists.
+read_helper_outcomes() {
+    local outcome stack_name
+    [ -s "$TEARDOWN_OUTCOME_FILE" ] || return 0
+    while read -r outcome stack_name; do
+        [ -n "$stack_name" ] || continue
+        case "$outcome" in
+            deleted) DELETED_STACKS+=("$stack_name") ;;
+            missing) MISSING_STACKS+=("$stack_name") ;;
+            *)       UNKNOWN_STACKS+=("$stack_name") ;;
+        esac
+    done < "$TEARDOWN_OUTCOME_FILE"
+    : > "$TEARDOWN_OUTCOME_FILE"
+    return 0
+}
+
 # Step 0: Delete security infrastructure first (WAF is attached to frontend ALB)
 echo ""
 echo "🗑️  Step 0: Deleting security infrastructure (WAF + CloudTrail)..."
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-security --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-security"
+if [ "$STACK_STATE" = "present" ]; then
   # Stop CloudTrail logging before deletion
   aws cloudtrail stop-logging --name ${PROJECT_NAME}-trail --region $AWS_REGION 2>/dev/null || true
 
@@ -106,42 +232,56 @@ if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-security --re
   echo "⏳ Waiting for security stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-security --region $AWS_REGION
   echo "✅ Security infrastructure deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-security")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "⚠️  Security stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-security")
 fi
 
 # Step 1: Delete observability CloudFormation stack
 echo ""
 echo "🗑️  Step 1: Deleting observability stack..."
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-observability --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-observability"
+if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-observability --region $AWS_REGION
   echo "⏳ Waiting for observability stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-observability --region $AWS_REGION
   echo "✅ Observability stack deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-observability")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "⚠️  Observability stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-observability")
 fi
 
 # Step 1.5: Delete Knowledge Bases
 echo ""
 echo "🗑️  Step 1.5: Deleting Knowledge Bases..."
-bash scripts/infrastructure/teardown-kb.sh --yes
+AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-kb.sh --yes
 
 # Step 1.6: Delete Bedrock Managed Prompts
 echo ""
 echo "🗑️  Step 1.6: Deleting Bedrock Managed Prompts..."
-bash scripts/infrastructure/teardown-prompts.sh
+AWS_REGION="$AWS_REGION" bash scripts/infrastructure/teardown-prompts.sh
+
+# Both helpers have run: fold the stack outcomes they recorded into the lists the
+# closing summary reports, so a Knowledge Base stack this script never looks up
+# itself cannot be left out of it. teardown-prompts.sh deletes managed prompts
+# rather than stacks, so it has no stack outcome to record.
+read_helper_outcomes
 
 # Step 2: Delete frontend CloudFormation stack
 echo ""
 echo "🗑️  Step 2: Deleting frontend..."
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-frontend --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-frontend"
+if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-frontend --region $AWS_REGION
   echo "⏳ Waiting for frontend stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-frontend --region $AWS_REGION
   echo "✅ Frontend deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-frontend")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "⚠️  Frontend stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-frontend")
 fi
 
 # Step 3: Clean up legacy EKS MCP infrastructure (if any)
@@ -151,13 +291,16 @@ echo "🗑️  Step 3: Cleaning up legacy EKS MCP infrastructure..."
 # Step 3.5: Delete Bedrock Guardrails
 echo ""
 echo "🗑️  Step 3.5: Deleting Bedrock Guardrails..."
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-guardrails --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-guardrails"
+if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-guardrails --region $AWS_REGION
   echo "⏳ Waiting for guardrails stack deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-guardrails --region $AWS_REGION
   echo "✅ Guardrails deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-guardrails")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "⚠️  Guardrails stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-guardrails")
 fi
 
 # Step 4: Delete AgentCore Runtime and Memory
@@ -182,33 +325,60 @@ if [ -f .bedrock_agentcore.yaml ]; then
 
     # Delete AgentCore Runtime (including ECR repository)
     echo "🗑️  Deleting AgentCore Runtime: $RUNTIME_ID"
-    uv run agentcore destroy --force --delete-ecr-repo || echo "⚠️  Runtime already deleted or not found"
+    DESTROY_FAILED=false
+    if ! uv run agentcore destroy --force --delete-ecr-repo; then
+        DESTROY_FAILED=true
+        echo "⚠️  agentcore destroy failed - verifying the runtime directly"
+    fi
 
-    # CRITICAL: Wait for runtime deletion to complete
+    # CRITICAL: Wait for runtime deletion to complete. The old loop read any
+    # failed get-agent-runtime call as proof the runtime was gone, so an
+    # AccessDenied answer reported a deletion that had not happened and the state
+    # file was removed anyway, leaving nothing to retry with. Only an explicit
+    # ResourceNotFound confirms it.
     if [ -n "$RUNTIME_ID" ] && [ "$RUNTIME_ID" != "null" ]; then
         echo "⏳ Waiting for AgentCore Runtime deletion to complete..."
         MAX_WAIT=300  # 5 minutes max
         ELAPSED=0
-        while [ $ELAPSED -lt $MAX_WAIT ]; do
-            if aws bedrock-agentcore-control get-agent-runtime \
-                --agent-runtime-id "$RUNTIME_ID" \
-                --region $AWS_REGION &>/dev/null; then
-                echo "   Still deleting... (${ELAPSED}s elapsed)"
-                sleep 10
-                ELAPSED=$((ELAPSED + 10))
-            else
-                echo "✅ AgentCore Runtime deleted"
-                break
-            fi
+        lookup_agentcore_runtime "$RUNTIME_ID"
+        while [ "$RUNTIME_LOOKUP_STATE" = "present" ] && [ $ELAPSED -lt $MAX_WAIT ]; do
+            echo "   Still deleting... (${ELAPSED}s elapsed)"
+            sleep 10
+            ELAPSED=$((ELAPSED + 10))
+            lookup_agentcore_runtime "$RUNTIME_ID"
         done
 
-        if [ $ELAPSED -ge $MAX_WAIT ]; then
-            echo "⚠️  Warning: Runtime deletion timeout after ${MAX_WAIT}s"
-            echo "   Continuing teardown, but manual cleanup may be needed"
-        fi
+        case "$RUNTIME_LOOKUP_STATE" in
+            gone)
+                echo "✅ AgentCore Runtime deleted"
+                ;;
+            present)
+                AGENTCORE_OUTCOME="unknown"
+                echo "⚠️  Warning: Runtime deletion timeout after ${MAX_WAIT}s"
+                echo "   The runtime still answers in $AWS_REGION, so it was not deleted"
+                ;;
+            *)
+                if [ "$DESTROY_FAILED" = true ]; then
+                    # Both the deletion and its verification failed, so nothing
+                    # here says the runtime is gone.
+                    AGENTCORE_OUTCOME="unknown"
+                    echo "❌ Could not verify that AgentCore Runtime $RUNTIME_ID was deleted"
+                    [ -n "$RUNTIME_LOOKUP_ERROR" ] && echo "   $RUNTIME_LOOKUP_ERROR"
+                else
+                    echo "✅ AgentCore Runtime deleted"
+                fi
+                ;;
+        esac
     fi
 
-    rm -f .bedrock_agentcore.yaml
+    # The state file names the runtime and the Memory a retry needs, so keep it
+    # whenever the deletion was not confirmed: removing it was what made the
+    # reported teardown unrecoverable (#854).
+    if [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
+        echo "ℹ️  Keeping .bedrock_agentcore.yaml so the teardown can be retried"
+    else
+        rm -f .bedrock_agentcore.yaml
+    fi
 else
     echo "⚠️  No runtime configuration found"
 fi
@@ -267,24 +437,30 @@ else
 fi
 
 # Step 5b: Delete CloudFormation stack
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-infrastructure --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-infrastructure"
+if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-infrastructure --region $AWS_REGION
   echo "⏳ Waiting for base infrastructure deletion..."
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-infrastructure --region $AWS_REGION
   echo "✅ Base infrastructure deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-infrastructure")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "⚠️  Infrastructure stack not found"
+  MISSING_STACKS+=("${PROJECT_NAME}-infrastructure")
 fi
 
 # Step 5c: Delete Solution ID tracking stack
 echo ""
 echo "🗑️  Step 5c: Deleting Solution ID tracking stack..."
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-solution-tracking --region $AWS_REGION &>/dev/null; then
+lookup_stack "${PROJECT_NAME}-solution-tracking"
+if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-solution-tracking --region $AWS_REGION
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-solution-tracking --region $AWS_REGION
   echo "✅ Solution tracking stack deleted"
-else
+  DELETED_STACKS+=("${PROJECT_NAME}-solution-tracking")
+elif [ "$STACK_STATE" = "absent" ]; then
   echo "ℹ️  Solution tracking stack not found (already deleted or never deployed)"
+  MISSING_STACKS+=("${PROJECT_NAME}-solution-tracking")
 fi
 
 # Step 6: Clean up downloaded KB documentation
@@ -301,8 +477,51 @@ fi
 
 echo ""
 echo "========================================="
-echo "🎉 Game Agent teardown completed successfully!"
-echo "   All AWS resources have been cleaned up."
+TEARDOWN_INCOMPLETE=false
+if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
+    # A resource whose state could not be established is still billing, so this
+    # run is incomplete however much else succeeded.
+    TEARDOWN_INCOMPLETE=true
+    echo "⚠️  Game Agent teardown is incomplete!"
+    if [ ${#DELETED_STACKS[@]} -gt 0 ]; then
+        echo "   Stacks deleted: ${DELETED_STACKS[*]}"
+    fi
+    if [ ${#UNKNOWN_STACKS[@]} -gt 0 ]; then
+        echo "   Stacks that could not be checked: ${UNKNOWN_STACKS[*]}"
+        echo "   Those lookups failed, so the stacks are not known to be gone."
+    fi
+    if [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
+        echo "   AgentCore Runtime: the deletion could not be confirmed."
+        echo "   $AGENTCORE_STATE_FILE was kept so the teardown can be retried."
+    fi
+    if [ ${#MISSING_STACKS[@]} -gt 0 ]; then
+        echo "   Stacks not found: ${MISSING_STACKS[*]}"
+    fi
+    echo ""
+    echo "   Fix the cause, re-run the teardown, then check the account."
+elif [ ${#DELETED_STACKS[@]} -gt 0 ]; then
+    echo "🎉 Game Agent teardown completed successfully!"
+    echo "   Stacks deleted: ${DELETED_STACKS[*]}"
+    if [ ${#MISSING_STACKS[@]} -gt 0 ]; then
+        echo "   Stacks not found: ${MISSING_STACKS[*]}"
+    fi
+elif [ "$DEPLOYMENT_STATE_FOUND" = true ]; then
+    # A deployment state existed, so Step 4 tore down the AgentCore resources it
+    # recorded, yet not one stack matched. That is a partial teardown and must
+    # not read as a complete one (#854).
+    TEARDOWN_INCOMPLETE=true
+    echo "⚠️  Game Agent teardown is incomplete!"
+    echo "   No Game Agent stack was found in $AWS_REGION."
+    echo "   Stacks not found: ${MISSING_STACKS[*]}"
+    echo "   A deployment state file was present, so the AgentCore resources it"
+    echo "   recorded were torn down."
+    echo ""
+    echo "   If the stacks were deployed to another Region, tear that Region down too:"
+    echo "     AWS_REGION=<deployment region> bash scripts/teardown.sh"
+else
+    echo "ℹ️  Nothing to tear down: no Game Agent stack was found in $AWS_REGION"
+    echo "   and there was no deployment state file."
+fi
 echo ""
 
 # IMPORTANT: Preserve account-wide observability resources
@@ -320,4 +539,8 @@ echo ""
 echo "These are shared resources that may be used by other applications."
 echo "They will continue to function for other deployments in this account."
 echo ""
+if [ "$TEARDOWN_INCOMPLETE" = true ]; then
+    echo "⚠️  Teardown incomplete - review the summary above"
+    exit 1
+fi
 echo "✅ Teardown complete (application-specific resources deleted)"

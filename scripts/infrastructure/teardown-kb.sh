@@ -12,14 +12,35 @@ echo "=================================================="
 echo "Region: $REGION"
 echo ""
 
+# The parent teardown (scripts/teardown.sh) reports what every step found, so
+# record each stack outcome where it can read it: "deleted", "missing" or
+# "unknown". An unset TEARDOWN_OUTCOME_FILE means a standalone run - nothing is
+# written and nothing else changes.
+record_stack_outcome() {
+  if [ -n "${TEARDOWN_OUTCOME_FILE:-}" ]; then
+    printf '%s %s\n' "$1" "$2" >> "$TEARDOWN_OUTCOME_FILE"
+  fi
+  return 0
+}
+
 # Function to delete KB stack
 delete_kb_stack() {
   local KB_NAME=$1
   local STACK_NAME="${PROJECT_NAME}-kb-${KB_NAME}"
+  local LOOKUP
 
-  # Check if stack exists
-  if ! aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" &>/dev/null; then
-    echo "⚠️  Stack $STACK_NAME does not exist, skipping"
+  # Check if stack exists. It counts as missing only on CloudFormation's explicit
+  # stack-does-not-exist ValidationError: any other failure (AccessDenied,
+  # throttling, a network error) is not proof it is gone.
+  if ! LOOKUP=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" 2>&1); then
+    if [[ "$LOOKUP" == *ValidationError* && "$LOOKUP" == *"does not exist"* ]]; then
+      echo "⚠️  Stack $STACK_NAME does not exist, skipping"
+      record_stack_outcome missing "$STACK_NAME"
+    else
+      echo "❌ Could not determine whether $STACK_NAME exists - it was left in place"
+      [ -n "$LOOKUP" ] && echo "   ${LOOKUP%%$'\n'*}"
+      record_stack_outcome unknown "$STACK_NAME"
+    fi
     return 0
   fi
 
@@ -51,13 +72,16 @@ delete_kb_stack() {
     --stack-name "$STACK_NAME" \
     --region "$REGION" 2>&1; then
     echo "✅ $KB_NAME KB torn down"
+    record_stack_outcome deleted "$STACK_NAME"
   else
     # Verify it's actually gone
     if aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" &>/dev/null; then
       echo "❌ $KB_NAME KB stack deletion failed - stack still exists!"
+      record_stack_outcome unknown "$STACK_NAME"
       return 1
     else
       echo "✅ $KB_NAME KB torn down (verified)"
+      record_stack_outcome deleted "$STACK_NAME"
     fi
   fi
 }
