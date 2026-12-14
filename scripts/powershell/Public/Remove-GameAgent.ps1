@@ -37,6 +37,13 @@ function Remove-GameAgent {
     $Profile = $resolved.Profile
     $profileArgs = $resolved.ProfileArgs
 
+    # Stop before the first deletion when the deployment state records another
+    # Region or cannot be read (#861). Steps 0-3.5 delete in -Region while Step 4
+    # acts on the resources named in the state file, so a mismatch used to tear
+    # down a mixture of two Regions.
+    $agentcoreState = Join-Path $backendPath '.bedrock_agentcore.yaml'
+    $null = Assert-GameAgentTeardownRegion -StatePath $agentcoreState -Region $Region
+
     function Invoke-Aws {
         param([Parameter(ValueFromRemainingArguments)][string[]]$AwsArgs)
         $allArgs = $AwsArgs + $profileArgs
