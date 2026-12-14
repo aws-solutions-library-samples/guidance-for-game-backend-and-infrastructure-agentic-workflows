@@ -17,6 +17,11 @@ completed successfully". What is checked here:
   the stack in place and makes the run incomplete.
 - A failed ``agentcore destroy`` whose verification also fails keeps the state
   file and carries the failure into the exit status.
+- A Memory deletion that failed is not a Memory that is gone, and neither is an
+  orphan the sweep could not delete (#868). Both keep the run incomplete.
+- After a failed ``stack-delete-complete`` wait, the Knowledge Base helper
+  records a deletion only on CloudFormation's explicit stack-does-not-exist
+  answer; a throttled or denied re-check leaves the stack unknown (#869).
 - The closing summary reports the stacks found and deleted, including the ones
   the Knowledge Base helper handled, and a run that confirmed nothing does not
   report success.
@@ -42,6 +47,10 @@ TEARDOWN_KB_SH = PROJECT_ROOT / "scripts" / "infrastructure" / "teardown-kb.sh"
 
 ACCOUNT_ID = "123456789012"
 RUNTIME_ID = "gameagentruntime-AbCdEf1234"
+MEMORY_ID = "gameagentmemory-AbCdEf1234"
+ORPHAN_RUNTIME_ID = "gameagentruntime-Orphan0001"
+ORPHAN_MEMORY_ID = "gameagentmemory-Orphan0002"
+KB_STACK = "game-agent-kb-cost"
 ALL_STACKS = (
     "game-agent-security",
     "game-agent-observability",
@@ -53,20 +62,29 @@ ALL_STACKS = (
 SUCCESS = "teardown completed successfully"
 
 # Offline aws stub. It records every call, answers the reads the scripts make,
-# and reproduces the three answers the lookups have to tell apart: a stack that
-# exists, CloudFormation's explicit stack-does-not-exist ValidationError, and a
-# lookup that failed for another reason (AccessDenied).
+# and reproduces the three answers the lookups have to tell apart: a resource
+# that exists, an explicit not-found answer (CloudFormation's
+# stack-does-not-exist ValidationError, or ResourceNotFoundException), and a
+# call that failed for another reason (AccessDenied, Throttling).
 AWS_STUB = f"""#!/bin/bash
 printf '%s\\n' "$*" >> "$STUB_AWS_LOG"
 
 stack=""
+resource_id=""
 previous=""
 for argument in "$@"; do
-    if [ "$previous" = "--stack-name" ]; then
-        stack="$argument"
-    fi
+    case "$previous" in
+        --stack-name) stack="$argument" ;;
+        --memory-id|--agent-runtime-id) resource_id="$argument" ;;
+    esac
     previous="$argument"
 done
+
+# True once this stack's own delete-stack call has been issued, which is what
+# separates the lookup before a deletion from the re-check after it.
+deletion_requested() {{
+    grep -q -- "delete-stack --stack-name $1 " "$STUB_AWS_LOG"
+}}
 
 case "$1 $2" in
     "configure get")
@@ -87,6 +105,27 @@ case "$1 $2" in
                 exit 254
                 ;;
         esac
+        # A stack named here answers normally until its deletion is requested and
+        # is throttled from then on: the shape #869 reported, where the re-check
+        # after a failed wait cannot reach CloudFormation at all.
+        case " $STUB_THROTTLED_AFTER_DELETE " in
+            *" $stack "*)
+                if deletion_requested "$stack"; then
+                    printf '%s\\n' "An error occurred (Throttling) when calling the DescribeStacks operation (reached max retries: 2): Rate exceeded" >&2
+                    exit 254
+                fi
+                ;;
+        esac
+        # A stack named here stops existing once its deletion is requested, so a
+        # re-check gets CloudFormation's explicit stack-does-not-exist answer.
+        case " $STUB_GONE_AFTER_DELETE " in
+            *" $stack "*)
+                if deletion_requested "$stack"; then
+                    printf '%s\\n' "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id $stack does not exist" >&2
+                    exit 254
+                fi
+                ;;
+        esac
         case " $STUB_EXISTING_STACKS " in
             *" $stack "*)
                 # The stub's stacks carry no outputs, so an Outputs query answers
@@ -102,8 +141,36 @@ case "$1 $2" in
                 ;;
         esac
         ;;
+    "cloudformation wait")
+        case " $STUB_WAIT_FAILURES " in
+            *" $stack "*)
+                printf '%s\\n' "Waiter StackDeleteComplete failed: Max attempts exceeded" >&2
+                exit 255
+                ;;
+        esac
+        ;;
     "s3api head-bucket")
         exit 254
+        ;;
+    "bedrock-agentcore-control list-agent-runtimes")
+        printf '%s\\n' "$STUB_ORPHAN_RUNTIMES"
+        ;;
+    "bedrock-agentcore-control list-memories")
+        printf '%s\\n' "$STUB_ORPHAN_MEMORIES"
+        ;;
+    "bedrock-agentcore-control delete-memory"|"bedrock-agentcore-control delete-agent-runtime")
+        case " $STUB_DENIED_DELETES " in
+            *" $resource_id "*)
+                printf '%s\\n' "An error occurred (AccessDeniedException) when calling the $2 operation: User: arn:aws:iam::{ACCOUNT_ID}:role/teardown is not authorized to perform it" >&2
+                exit 254
+                ;;
+        esac
+        case " $STUB_MISSING_DELETES " in
+            *" $resource_id "*)
+                printf '%s\\n' "An error occurred (ResourceNotFoundException) when calling the $2 operation: $resource_id not found" >&2
+                exit 254
+                ;;
+        esac
         ;;
     "bedrock-agentcore-control get-agent-runtime")
         case "${{STUB_RUNTIME_LOOKUP:-not_found}}" in
@@ -129,6 +196,7 @@ if [ "${STUB_YQ_EXIT:-0}" != "0" ]; then
 fi
 case "$2" in
     *agent_arn*) printf '%s\\n' "${STUB_STATE_ARN:-null}" ;;
+    *memory_id*) printf '%s\\n' "${STUB_STATE_MEMORY_ID:-null}" ;;
     *) printf '%s\\n' null ;;
 esac
 """
@@ -205,13 +273,18 @@ class _TeardownTestCase(unittest.TestCase):
         """Swap the logging stub for the Knowledge Base helper the parent ships."""
         _write_executable(self.kb_helper, TEARDOWN_KB_SH.read_text(encoding="utf-8"))
 
-    def write_state(self, region: str | None) -> None:
-        """Write a deployment state file; ``None`` records no runtime ARN."""
+    def write_state(self, region: str | None, memory_id: str | None = None) -> None:
+        """Write a deployment state file; ``None`` records no runtime ARN.
+
+        ``memory_id`` records an AgentCore Memory for Step 4 to delete; without
+        one the script reports no memory ID in the configuration.
+        """
         self.state_file.write_text("agents:\n  gameagentruntime: {}\n", encoding="utf-8")
         self.state_arn = (
             "null" if region is None
             else f"arn:aws:bedrock-agentcore:{region}:{ACCOUNT_ID}:runtime/{RUNTIME_ID}"
         )
+        self.state_memory_id = "null" if memory_id is None else memory_id
 
     def write_malformed_state(self) -> None:
         """Write a state file yq cannot parse, and make the stub report that."""
@@ -227,7 +300,14 @@ class _TeardownTestCase(unittest.TestCase):
         configure_exit: str = "0",
         existing_stacks: tuple[str, ...] = (),
         denied_stacks: tuple[str, ...] = (),
+        wait_failures: tuple[str, ...] = (),
+        throttled_after_delete: tuple[str, ...] = (),
+        gone_after_delete: tuple[str, ...] = (),
         runtime_lookup: str = "not_found",
+        denied_deletes: tuple[str, ...] = (),
+        missing_deletes: tuple[str, ...] = (),
+        orphan_runtimes: tuple[str, ...] = (),
+        orphan_memories: tuple[str, ...] = (),
         uv_exit: str = "0",
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
@@ -242,10 +322,18 @@ class _TeardownTestCase(unittest.TestCase):
                 "STUB_CONFIGURE_EXIT": configure_exit,
                 "STUB_EXISTING_STACKS": " ".join(existing_stacks),
                 "STUB_DENIED_STACKS": " ".join(denied_stacks),
+                "STUB_WAIT_FAILURES": " ".join(wait_failures),
+                "STUB_THROTTLED_AFTER_DELETE": " ".join(throttled_after_delete),
+                "STUB_GONE_AFTER_DELETE": " ".join(gone_after_delete),
                 "STUB_RUNTIME_LOOKUP": runtime_lookup,
+                "STUB_DENIED_DELETES": " ".join(denied_deletes),
+                "STUB_MISSING_DELETES": " ".join(missing_deletes),
+                "STUB_ORPHAN_RUNTIMES": " ".join(orphan_runtimes),
+                "STUB_ORPHAN_MEMORIES": " ".join(orphan_memories),
                 "STUB_UV_EXIT": uv_exit,
                 "STUB_YQ_EXIT": getattr(self, "yq_exit", "0"),
                 "STUB_STATE_ARN": getattr(self, "state_arn", "null"),
+                "STUB_STATE_MEMORY_ID": getattr(self, "state_memory_id", "null"),
             }
         )
         if region is not None:
@@ -552,6 +640,99 @@ class TeardownAgentCoreVerificationTests(_TeardownTestCase):
         self.assertFalse(self.state_file.exists())
 
 
+class TeardownAgentCoreMemoryTests(_TeardownTestCase):
+    """A Memory deletion that failed is not a Memory that is gone (#868).
+
+    Step 4 ran ``delete-memory`` as ``... 2>/dev/null && echo deleted || echo
+    "Memory already deleted or not found"``, so an AccessDenied or a throttled
+    answer read as "already deleted". The state file was then removed and the
+    run still exited 0 with "teardown completed successfully", leaving a Memory
+    that was still there and still billing, with nothing to retry from.
+    """
+
+    def test_a_denied_memory_deletion_is_reported_as_an_incomplete_teardown(self) -> None:
+        self.write_state("us-west-2", memory_id=MEMORY_ID)
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS,
+            denied_deletes=(MEMORY_ID,),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
+        self.assertNotIn("Memory already deleted or not found", result.stdout)
+        self.assertIn(f"Could not delete AgentCore Memory {MEMORY_ID}", result.stdout)
+        self.assertIn("AgentCore Memory: the deletion could not be confirmed.", result.stdout)
+        self.assertIn("Keeping .bedrock_agentcore.yaml", result.stdout)
+        self.assertTrue(
+            self.state_file.exists(),
+            "an unconfirmed Memory deletion must leave the retry state in place",
+        )
+
+    def test_a_memory_the_cli_confirms_gone_completes_the_teardown(self) -> None:
+        """Control: a deleted Memory, and one that answers not found, both pass.
+
+        Reporting every Memory as unresolved would be its own bug, so both
+        confirmed answers are pinned here. Both already hold on main.
+        """
+        for expected, missing_deletes in (
+            ("Memory deleted", ()),
+            ("Memory already deleted or not found", (MEMORY_ID,)),
+        ):
+            with self.subTest(expected):
+                self.write_state("us-west-2", memory_id=MEMORY_ID)
+                result = self.run_teardown(
+                    region="us-west-2",
+                    existing_stacks=ALL_STACKS,
+                    missing_deletes=missing_deletes,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(expected, result.stdout)
+                self.assertIn(SUCCESS, result.stdout)
+                self.assertFalse(self.state_file.exists())
+
+
+class TeardownOrphanSweepTests(_TeardownTestCase):
+    """An orphan the sweep could not delete keeps the run incomplete (#868).
+
+    The sweep's ``Could not delete runtime`` and ``Could not delete memory``
+    branches only printed a warning, so a denied orphan deletion left the
+    resource running and the run still reported success.
+    """
+
+    def test_a_denied_orphan_deletion_makes_the_run_incomplete(self) -> None:
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS,
+            orphan_runtimes=(ORPHAN_RUNTIME_ID,),
+            orphan_memories=(ORPHAN_MEMORY_ID,),
+            denied_deletes=(ORPHAN_RUNTIME_ID, ORPHAN_MEMORY_ID),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
+        self.assertIn(f"Could not delete orphaned runtime {ORPHAN_RUNTIME_ID}", result.stdout)
+        self.assertIn(f"Could not delete orphaned memory {ORPHAN_MEMORY_ID}", result.stdout)
+        left_in_place = result.stdout.split("Orphaned AgentCore resources left in place:")[1]
+        self.assertIn(ORPHAN_RUNTIME_ID, left_in_place)
+        self.assertIn(ORPHAN_MEMORY_ID, left_in_place)
+
+    def test_orphans_the_sweep_deleted_do_not_make_the_run_incomplete(self) -> None:
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS,
+            orphan_runtimes=(ORPHAN_RUNTIME_ID,),
+            orphan_memories=(ORPHAN_MEMORY_ID,),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Orphaned runtime deleted", result.stdout)
+        self.assertIn("Orphaned memory deleted", result.stdout)
+        self.assertIn(SUCCESS, result.stdout)
+        self.assertNotIn("left in place", result.stdout)
+
+
 class TeardownSummaryTests(_TeardownTestCase):
     """The summary reports what was found, and a partial teardown is not success."""
 
@@ -638,6 +819,62 @@ class TeardownHelperOutcomeTests(_TeardownTestCase):
         self.assertNotIn(SUCCESS, result.stdout)
         self.assertIn("Stacks that could not be checked: game-agent-kb-eks", result.stdout)
         self.assertNotIn("delete-stack --stack-name game-agent-kb-eks", self.aws_log_text())
+
+
+class KnowledgeBaseDeletionVerificationTests(_TeardownTestCase):
+    """After a failed wait, only a confirmed absence is a deletion (#869).
+
+    When ``wait stack-delete-complete`` failed, the helper re-checked with
+    ``describe-stacks ... &>/dev/null`` and read any failure of that call as
+    proof the stack was gone. A throttled or denied re-check therefore printed
+    "KB torn down (verified)", recorded ``deleted``, and the parent teardown
+    reported success for a Knowledge Base stack that still existed.
+    """
+
+    def test_a_throttled_recheck_after_a_failed_wait_is_not_a_deletion(self) -> None:
+        self.install_real_kb_helper()
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=(KB_STACK,),
+            wait_failures=(KB_STACK,),
+            throttled_after_delete=(KB_STACK,),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
+        self.assertNotIn("KB torn down (verified)", result.stdout)
+        self.assertNotIn("Stacks deleted:", result.stdout)
+        self.assertIn(f"Could not verify that {KB_STACK} was deleted", result.stdout)
+        self.assertIn(f"Stacks that could not be checked: {KB_STACK}", result.stdout)
+
+    def test_a_failed_wait_with_a_confirmed_absence_is_still_a_deletion(self) -> None:
+        """Control: the explicit does-not-exist answer still counts as deleted."""
+        self.install_real_kb_helper()
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=(KB_STACK,),
+            wait_failures=(KB_STACK,),
+            gone_after_delete=(KB_STACK,),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("KB torn down (verified)", result.stdout)
+        self.assertIn(f"Stacks deleted: {KB_STACK}", result.stdout)
+        self.assertIn(SUCCESS, result.stdout)
+
+    def test_a_failed_wait_on_a_stack_that_still_answers_is_incomplete(self) -> None:
+        """Control: a stack the re-check still sees was not deleted."""
+        self.install_real_kb_helper()
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=(KB_STACK,),
+            wait_failures=(KB_STACK,),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
+        self.assertIn("stack deletion failed - stack still exists!", result.stdout)
+        self.assertIn(f"Stacks that could not be checked: {KB_STACK}", result.stdout)
 
 
 class TeardownStaticChecks(unittest.TestCase):
