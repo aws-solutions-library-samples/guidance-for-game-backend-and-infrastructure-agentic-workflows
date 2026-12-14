@@ -113,6 +113,14 @@ DELETED_STACKS=()
 MISSING_STACKS=()
 UNKNOWN_STACKS=()
 AGENTCORE_OUTCOME="none"
+MEMORY_OUTCOME="none"
+# AgentCore Memories and orphaned resources whose deletion failed for a reason
+# other than ResourceNotFound, so they are not known to be gone.
+UNKNOWN_AGENTCORE=()
+# Orphan listings that failed: an unchecked listing is not proof that nothing
+# was left behind, so it also makes the run incomplete.
+UNCHECKED_ORPHANS=()
+AGENTCORE_STATE_KEPT=false
 
 # The two teardown helpers run as separate processes, so they record their own
 # stack outcomes in this file for the closing summary to read.
@@ -161,6 +169,33 @@ lookup_agentcore_runtime() {
     fi
     RUNTIME_LOOKUP_STATE="unknown"
     RUNTIME_LOOKUP_ERROR="${output%%$'\n'*}"
+    return 0
+}
+
+# Runs one bedrock-agentcore-control deletion and sets AGENTCORE_DELETE_STATE to
+# deleted, gone or unknown. As with the lookups, only an explicit
+# ResourceNotFound answer means the resource is already gone: an AccessDenied,
+# throttled or conflicting deletion used to be reported as "already deleted"
+# while the resource kept running (#868). An unknown deletion is added to
+# UNKNOWN_AGENTCORE and makes the run incomplete.
+# Usage: delete_agentcore_resource <label> <operation> <arguments...>
+delete_agentcore_resource() {
+    local label="$1" output
+    shift
+    if output=$(aws bedrock-agentcore-control "$@" --region "$AWS_REGION" 2>&1); then
+        AGENTCORE_DELETE_STATE="deleted"
+        echo "✅ $label deleted"
+        return 0
+    fi
+    if [[ "$output" == *ResourceNotFound* ]]; then
+        AGENTCORE_DELETE_STATE="gone"
+        echo "ℹ️  $label was already deleted"
+        return 0
+    fi
+    AGENTCORE_DELETE_STATE="unknown"
+    UNKNOWN_AGENTCORE+=("$label")
+    echo "❌ Could not delete $label - it may still exist"
+    [ -n "$output" ] && echo "   ${output%%$'\n'*}"
     return 0
 }
 
@@ -316,9 +351,8 @@ if [ -f .bedrock_agentcore.yaml ]; then
     # Delete Memory FIRST (before runtime)
     if [ -n "$MEMORY_ID" ] && [ "$MEMORY_ID" != "null" ]; then
         echo "🗑️  Deleting AgentCore Memory: $MEMORY_ID"
-        aws bedrock-agentcore-control delete-memory \
-            --memory-id "$MEMORY_ID" \
-            --region $AWS_REGION 2>/dev/null && echo "✅ Memory deleted" || echo "⚠️  Memory already deleted or not found"
+        delete_agentcore_resource "AgentCore Memory $MEMORY_ID" delete-memory --memory-id "$MEMORY_ID"
+        MEMORY_OUTCOME="$AGENTCORE_DELETE_STATE"
     else
         echo "⚠️  No memory ID found in configuration"
     fi
@@ -372,9 +406,10 @@ if [ -f .bedrock_agentcore.yaml ]; then
     fi
 
     # The state file names the runtime and the Memory a retry needs, so keep it
-    # whenever the deletion was not confirmed: removing it was what made the
-    # reported teardown unrecoverable (#854).
-    if [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
+    # whenever either deletion was not confirmed: removing it was what made the
+    # reported teardown unrecoverable (#854, #868).
+    if [ "$AGENTCORE_OUTCOME" = "unknown" ] || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ]; then
+        AGENTCORE_STATE_KEPT=true
         echo "ℹ️  Keeping .bedrock_agentcore.yaml so the teardown can be retried"
     else
         rm -f .bedrock_agentcore.yaml
@@ -387,36 +422,44 @@ fi
 echo ""
 echo "🔍 Checking for orphaned AgentCore resources..."
 
-# Clean up orphaned runtimes
-ORPHAN_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes \
-    --region $AWS_REGION \
-    --query 'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`)].agentRuntimeId' \
-    --output text 2>/dev/null)
-
-if [ -n "$ORPHAN_RUNTIMES" ]; then
-    for RUNTIME_ID in $ORPHAN_RUNTIMES; do
-        echo "🗑️  Deleting orphaned runtime: $RUNTIME_ID"
-        aws bedrock-agentcore-control delete-agent-runtime \
-            --agent-runtime-id "$RUNTIME_ID" \
-            --region $AWS_REGION 2>/dev/null && echo "✅ Runtime deleted" || echo "⚠️  Could not delete runtime"
+# Clean up orphaned runtimes. A runtime or Memory already DELETING is skipped:
+# its deletion was already requested (Step 4's Memory usually is), and a second
+# request can be refused with a ConflictException that is not a failure to report.
+if ORPHAN_RUNTIMES=$(aws bedrock-agentcore-control list-agent-runtimes \
+        --region "$AWS_REGION" \
+        --query 'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`) && status != `DELETING`].agentRuntimeId' \
+        --output text 2>/dev/null); then
+    for ORPHAN_ID in $ORPHAN_RUNTIMES; do
+        # Step 4 already reported this runtime's unconfirmed deletion.
+        [ "$ORPHAN_ID" = "${RUNTIME_ID:-}" ] && [ "$AGENTCORE_OUTCOME" = "unknown" ] && continue
+        echo "🗑️  Deleting orphaned runtime: $ORPHAN_ID"
+        delete_agentcore_resource "orphaned AgentCore Runtime $ORPHAN_ID" \
+            delete-agent-runtime --agent-runtime-id "$ORPHAN_ID"
     done
+else
+    UNCHECKED_ORPHANS+=("runtimes")
+    echo "❌ Could not list AgentCore runtimes, so orphaned runtimes were not checked"
 fi
 
 # Clean up orphaned memories
-ORPHAN_MEMORIES=$(aws bedrock-agentcore-control list-memories \
-    --region $AWS_REGION \
-    --query 'memories[?starts_with(id, `gameagent`)].id' \
-    --output text 2>/dev/null)
-
-if [ -n "$ORPHAN_MEMORIES" ]; then
-    for MEMORY_ID in $ORPHAN_MEMORIES; do
-        echo "🗑️  Deleting orphaned memory: $MEMORY_ID"
-        aws bedrock-agentcore-control delete-memory \
-            --memory-id "$MEMORY_ID" \
-            --region $AWS_REGION 2>/dev/null && echo "✅ Memory deleted" || echo "⚠️  Could not delete memory"
-    done
+if ORPHAN_MEMORIES=$(aws bedrock-agentcore-control list-memories \
+        --region "$AWS_REGION" \
+        --query 'memories[?starts_with(id, `gameagent`) && status != `DELETING`].id' \
+        --output text 2>/dev/null); then
+    if [ -n "$ORPHAN_MEMORIES" ]; then
+        for ORPHAN_ID in $ORPHAN_MEMORIES; do
+            # Step 4 already reported this Memory's failed deletion.
+            [ "$ORPHAN_ID" = "${MEMORY_ID:-}" ] && [ "$MEMORY_OUTCOME" = "unknown" ] && continue
+            echo "🗑️  Deleting orphaned memory: $ORPHAN_ID"
+            delete_agentcore_resource "orphaned AgentCore Memory $ORPHAN_ID" \
+                delete-memory --memory-id "$ORPHAN_ID"
+        done
+    else
+        echo "✅ No orphaned memories found"
+    fi
 else
-    echo "✅ No orphaned memories found"
+    UNCHECKED_ORPHANS+=("memories")
+    echo "❌ Could not list AgentCore memories, so orphaned memories were not checked"
 fi
 
 cd ..
@@ -478,7 +521,8 @@ fi
 echo ""
 echo "========================================="
 TEARDOWN_INCOMPLETE=false
-if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
+if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ] \
+        || [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ] || [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
     # A resource whose state could not be established is still billing, so this
     # run is incomplete however much else succeeded.
     TEARDOWN_INCOMPLETE=true
@@ -492,6 +536,19 @@ if [ ${#UNKNOWN_STACKS[@]} -gt 0 ] || [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
     fi
     if [ "$AGENTCORE_OUTCOME" = "unknown" ]; then
         echo "   AgentCore Runtime: the deletion could not be confirmed."
+    fi
+    if [ ${#UNKNOWN_AGENTCORE[@]} -gt 0 ]; then
+        echo "   AgentCore resources that could not be deleted:"
+        for resource in "${UNKNOWN_AGENTCORE[@]}"; do
+            echo "     - $resource"
+        done
+    fi
+    if [ ${#UNCHECKED_ORPHANS[@]} -gt 0 ]; then
+        for kind in "${UNCHECKED_ORPHANS[@]}"; do
+            echo "   Orphaned AgentCore $kind could not be listed, so they were not checked."
+        done
+    fi
+    if [ "$AGENTCORE_STATE_KEPT" = true ]; then
         echo "   $AGENTCORE_STATE_FILE was kept so the teardown can be retried."
     fi
     if [ ${#MISSING_STACKS[@]} -gt 0 ]; then
