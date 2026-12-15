@@ -57,6 +57,7 @@ Describe 'GameAgent Module' {
             'Initialize-GameAgentServiceLinkedRole'
             'Initialize-GameAgentDynamoDbKmsKey'
             'Assert-GameAgentTeardownRegion'
+            'Get-GameAgentStackState'
         )
         $exported = (Get-Module -Name GameAgent).ExportedCommands.Keys
         foreach ($fn in $privateFunctions) {
