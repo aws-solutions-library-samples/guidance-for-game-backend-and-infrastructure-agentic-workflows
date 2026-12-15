@@ -23,6 +23,10 @@ completed successfully". What is checked here:
   deletion keeps the state file (#868).
 - After a failed Knowledge Base stack wait, only the stack-does-not-exist answer
   records the stack as deleted (#869).
+- The Knowledge Base helper clears both the ``GBAW_``-prefixed IDs the deploy
+  writes and the unprefixed ones from ``backend/.env.local``, for the stacks it
+  saw gone and no others, and says it cleaned the file only when a line went
+  (#876).
 - The closing summary reports the stacks found and deleted, including the ones
   the Knowledge Base helper handled, and a run that confirmed nothing does not
   report success.
@@ -35,6 +39,7 @@ All identifiers are synthetic.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -45,6 +50,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TEARDOWN_SH = PROJECT_ROOT / "scripts" / "teardown.sh"
 DEPLOY_SH = PROJECT_ROOT / "scripts" / "deploy.sh"
 TEARDOWN_KB_SH = PROJECT_ROOT / "scripts" / "infrastructure" / "teardown-kb.sh"
+DEPLOY_KB_SH = PROJECT_ROOT / "scripts" / "infrastructure" / "deploy-kb.sh"
 
 ACCOUNT_ID = "123456789012"
 RUNTIME_ID = "gameagentruntime-AbCdEf1234"
@@ -920,6 +926,134 @@ class TeardownKnowledgeBaseRecheckTests(_TeardownTestCase):
         self.assertIn("cost KB torn down (verified)", result.stdout)
         self.assertIn(f"Stacks deleted: {self.STACK}", result.stdout)
         self.assertIn(SUCCESS, result.stdout)
+
+
+class TeardownKnowledgeBaseEnvFileTests(_TeardownTestCase):
+    """backend/.env.local keeps only the IDs a retry still needs (#876).
+
+    ``deploy-kb.sh`` writes the ``GBAW_``-prefixed names and the backend reads
+    those, so a teardown that removed only the unprefixed ones left the backend
+    configured with deleted Knowledge Bases while reporting a cleanup.
+    """
+
+    GAMELIFT_ID = "gameliftkb01"
+    EKS_ID = "ekskb01"
+    COST_ID = "costkb01"
+    LEGACY_ID = "legacykb01"
+    # Lines no Knowledge Base owns: another helper's entry, a setting, and a name
+    # that merely ends with one of the Knowledge Base names.
+    UNRELATED = (
+        "AWS_REGION=us-west-2",
+        "GBAW_ORCHESTRATOR_PROMPT_ARN=arn:aws:bedrock:us-west-2:123456789012:prompt/ABCDEF1234",
+        "GBAW_LEGACY_GAMELIFT_KB_ID=notthisone01",
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.env_file = self.tree / "backend" / ".env.local"
+
+    def write_env_file(self, *lines: str) -> None:
+        self.env_file.write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
+
+    def env_lines(self) -> list[str]:
+        return self.env_file.read_text(encoding="utf-8").splitlines()
+
+    def run_kb_helper(self, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.install_real_kb_helper()
+        return self.run_teardown(region="us-west-2", kb_helper_only=True, **kwargs)  # type: ignore[arg-type]
+
+    def test_the_prefixed_ids_the_deploy_wrote_are_removed(self) -> None:
+        self.write_env_file(
+            f"GBAW_GAMELIFT_KB_ID={self.GAMELIFT_ID}",
+            f"GBAW_EKS_KB_ID={self.EKS_ID}",
+            f"GBAW_COST_KB_ID={self.COST_ID}",
+            f"GBAW_KNOWLEDGE_BASE_ID={self.LEGACY_ID}",
+            *self.UNRELATED,
+        )
+        result = self.run_kb_helper()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), list(self.UNRELATED))
+        self.assertIn("Cleaned up", result.stdout)
+        # The IDs are removed, never echoed.
+        for value in (self.GAMELIFT_ID, self.EKS_ID, self.COST_ID, self.LEGACY_ID):
+            self.assertNotIn(value, result.stdout)
+
+    def test_the_unprefixed_ids_are_removed_as_well(self) -> None:
+        self.write_env_file(
+            f"GAMELIFT_KB_ID={self.GAMELIFT_ID}",
+            f"EKS_KB_ID={self.EKS_ID}",
+            f"COST_KB_ID={self.COST_ID}",
+            f"KNOWLEDGE_BASE_ID={self.LEGACY_ID}",
+            *self.UNRELATED,
+        )
+        result = self.run_kb_helper()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), list(self.UNRELATED))
+
+    def test_a_stack_whose_outcome_is_unknown_keeps_its_id(self) -> None:
+        # The EKS lookup is denied, so this run cannot say that stack is gone:
+        # its ID stays for the retry, and so does the legacy name, which belongs
+        # to no single stack.
+        self.write_env_file(
+            f"GBAW_GAMELIFT_KB_ID={self.GAMELIFT_ID}",
+            f"GBAW_EKS_KB_ID={self.EKS_ID}",
+            f"EKS_KB_ID={self.EKS_ID}",
+            f"GBAW_COST_KB_ID={self.COST_ID}",
+            f"KNOWLEDGE_BASE_ID={self.LEGACY_ID}",
+            *self.UNRELATED,
+        )
+        result = self.run_kb_helper(denied_stacks=("game-agent-kb-eks",))
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Stacks not confirmed deleted: game-agent-kb-eks", result.stdout)
+        self.assertEqual(
+            self.env_lines(),
+            [
+                f"GBAW_EKS_KB_ID={self.EKS_ID}",
+                f"EKS_KB_ID={self.EKS_ID}",
+                f"KNOWLEDGE_BASE_ID={self.LEGACY_ID}",
+                *self.UNRELATED,
+            ],
+        )
+
+    def test_a_run_that_confirmed_nothing_leaves_the_file_alone(self) -> None:
+        lines = (
+            f"GBAW_GAMELIFT_KB_ID={self.GAMELIFT_ID}",
+            f"GBAW_EKS_KB_ID={self.EKS_ID}",
+            f"GBAW_COST_KB_ID={self.COST_ID}",
+            *self.UNRELATED,
+        )
+        self.write_env_file(*lines)
+        result = self.run_kb_helper(
+            denied_stacks=("game-agent-kb-gamelift", "game-agent-kb-eks", "game-agent-kb-cost")
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), list(lines))
+        self.assertNotIn("Cleaned up", result.stdout)
+
+    def test_a_file_with_no_knowledge_base_id_is_not_reported_as_cleaned(self) -> None:
+        self.write_env_file(*self.UNRELATED)
+        result = self.run_kb_helper()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), list(self.UNRELATED))
+        self.assertNotIn("Cleaned up", result.stdout)
+
+    def test_the_removed_names_are_the_ones_the_deploy_writes(self) -> None:
+        # Whatever deploy-kb.sh removes before writing is what a teardown has to
+        # remove after deleting, so the two lists cannot drift apart.
+        deploy_text = DEPLOY_KB_SH.read_text(encoding="utf-8")
+        written = set(re.findall(r'^echo "(\w+)=\$', deploy_text, re.MULTILINE))
+        self.assertEqual(written, {"GBAW_GAMELIFT_KB_ID", "GBAW_EKS_KB_ID", "GBAW_COST_KB_ID"})
+
+        self.write_env_file(*(f"{name}=removeme01" for name in sorted(written)))
+        result = self.run_kb_helper()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), [])
 
 
 class TeardownStaticChecks(unittest.TestCase):

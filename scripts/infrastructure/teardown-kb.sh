@@ -20,13 +20,20 @@ echo ""
 # incomplete summary and a non-zero exit instead of "All Knowledge Bases torn
 # down!".
 KB_UNCONFIRMED=()
+# Short KB names ("gamelift", "eks", "cost") this run saw gone: deleted, or
+# already missing. Only their IDs leave backend/.env.local, so a stack with an
+# unknown outcome keeps the ID a retry or a local check still needs (#872, #874).
+KB_CONFIRMED_GONE=()
 
 record_stack_outcome() {
-  if [ "$1" = "unknown" ]; then
-    KB_UNCONFIRMED+=("$2")
+  local OUTCOME="$1" STACK="$2"
+  if [ "$OUTCOME" = "unknown" ]; then
+    KB_UNCONFIRMED+=("$STACK")
+  else
+    KB_CONFIRMED_GONE+=("${STACK#"${PROJECT_NAME}-kb-"}")
   fi
   if [ -n "${TEARDOWN_OUTCOME_FILE:-}" ]; then
-    printf '%s %s\n' "$1" "$2" >> "$TEARDOWN_OUTCOME_FILE"
+    printf '%s %s\n' "$OUTCOME" "$STACK" >> "$TEARDOWN_OUTCOME_FILE"
   fi
   return 0
 }
@@ -106,15 +113,37 @@ delete_kb_stack "gamelift"
 delete_kb_stack "eks"
 delete_kb_stack "cost"
 
-# Clean up .env.local
+# Clean up .env.local. deploy-kb.sh writes the GBAW_-prefixed names and removes
+# both spellings before writing, so both go here too: the backend reads the
+# prefixed ones, and leaving them behind pointed it at deleted Knowledge Bases
+# (#876). Only the stacks this run saw gone are cleared.
 ENV_FILE="$(cd "$(dirname "$0")/../../backend" && pwd)/.env.local"
-if [ -f "$ENV_FILE" ]; then
-  sed -i.bak '/^GAMELIFT_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^EKS_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^COST_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^KNOWLEDGE_BASE_ID=/d' "$ENV_FILE" 2>/dev/null || true
+if [ -f "$ENV_FILE" ] && [ ${#KB_CONFIRMED_GONE[@]} -gt 0 ]; then
+  KB_ID_NAMES=()
+  for KB_NAME in "${KB_CONFIRMED_GONE[@]}"; do
+    # tr, not ${KB_NAME^^}: macOS still ships bash 3.2.
+    KB_ID_STEM=$(printf '%s' "$KB_NAME" | tr '[:lower:]' '[:upper:]')
+    KB_ID_NAMES+=("${KB_ID_STEM}_KB_ID" "GBAW_${KB_ID_STEM}_KB_ID")
+  done
+  # The legacy single-KB names belong to no one stack, so they go only once
+  # every stack is confirmed gone.
+  if [ ${#KB_UNCONFIRMED[@]} -eq 0 ]; then
+    KB_ID_NAMES+=("KNOWLEDGE_BASE_ID" "GBAW_KNOWLEDGE_BASE_ID")
+  fi
+
+  KB_ENV_CLEANED=0
+  for KB_ID_NAME in "${KB_ID_NAMES[@]}"; do
+    grep -q "^${KB_ID_NAME}=" "$ENV_FILE" 2>/dev/null || continue
+    sed -i.bak "/^${KB_ID_NAME}=/d" "$ENV_FILE" 2>/dev/null || true
+    grep -q "^${KB_ID_NAME}=" "$ENV_FILE" 2>/dev/null || KB_ENV_CLEANED=1
+  done
   rm -f "$ENV_FILE.bak"
-  echo "✅ Cleaned up $ENV_FILE"
+
+  # Say it only when a line really went: the message used to report a cleanup
+  # that had not happened.
+  if [ "$KB_ENV_CLEANED" -eq 1 ]; then
+    echo "✅ Cleaned up $ENV_FILE"
+  fi
 fi
 
 echo ""
