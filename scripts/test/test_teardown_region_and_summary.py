@@ -922,6 +922,63 @@ class TeardownKnowledgeBaseRecheckTests(_TeardownTestCase):
         self.assertIn(SUCCESS, result.stdout)
 
 
+class TeardownKnowledgeBaseEnvCleanupTests(_TeardownTestCase):
+    """The helper removes both forms of a KB ID, only for stacks confirmed gone (#876)."""
+
+    # Synthetic identifiers only.
+    ENV_LINES = (
+        "GBAW_GAMELIFT_KB_ID=KBGAMELIFT1",
+        "GBAW_EKS_KB_ID=KBEKS00001",
+        "GBAW_COST_KB_ID=KBCOST0001",
+        "GAMELIFT_KB_ID=KBLEGACY01",
+        "KNOWLEDGE_BASE_ID=KBLEGACY02",
+        "GBAW_GAMELIFT_PROMPT_ARN=arn:aws:bedrock:us-west-2:123456789012:prompt/EXAMPLE",
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.install_real_kb_helper()
+        self.env_file = self.tree / "backend" / ".env.local"
+        self.env_file.write_text("\n".join(self.ENV_LINES) + "\n", encoding="utf-8")
+
+    def env_lines(self) -> list[str]:
+        return self.env_file.read_text(encoding="utf-8").splitlines()
+
+    def test_every_confirmed_stack_loses_both_forms_of_its_id(self) -> None:
+        # One stack is deleted; the other two are already missing.
+        result = self.run_teardown(
+            region="us-west-2", existing_stacks=("game-agent-kb-cost",), kb_helper_only=True
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), [self.ENV_LINES[-1]])
+        self.assertIn("Removed Knowledge Base IDs from", result.stdout)
+
+    def test_an_unconfirmed_stack_keeps_its_id_and_the_legacy_id(self) -> None:
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=("game-agent-kb-cost",),
+            denied_stacks=("game-agent-kb-eks",),
+            kb_helper_only=True,
+        )
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.env_lines(),
+            ["GBAW_EKS_KB_ID=KBEKS00001", "KNOWLEDGE_BASE_ID=KBLEGACY02", self.ENV_LINES[-1]],
+        )
+        self.assertIn("Kept the Knowledge Base IDs of the stacks not confirmed deleted", result.stdout)
+
+    def test_a_file_without_knowledge_base_ids_is_left_as_it_is(self) -> None:
+        self.env_file.write_text(self.ENV_LINES[-1] + "\n", encoding="utf-8")
+        result = self.run_teardown(region="us-west-2", kb_helper_only=True)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.env_lines(), [self.ENV_LINES[-1]])
+        self.assertNotIn("Removed Knowledge Base IDs", result.stdout)
+        self.assertFalse((self.tree / "backend" / ".env.local.bak").exists())
+
+
 class TeardownStaticChecks(unittest.TestCase):
     def test_the_changed_scripts_have_valid_bash_syntax(self) -> None:
         for script in (TEARDOWN_SH, TEARDOWN_KB_SH):

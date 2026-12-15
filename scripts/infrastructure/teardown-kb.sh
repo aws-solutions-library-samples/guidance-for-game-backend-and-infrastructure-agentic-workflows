@@ -20,10 +20,16 @@ echo ""
 # incomplete summary and a non-zero exit instead of "All Knowledge Bases torn
 # down!".
 KB_UNCONFIRMED=()
+# Knowledge Bases whose stack was deleted or was already missing: only their IDs
+# are removed from backend/.env.local, so an incomplete teardown keeps the IDs a
+# retry or a local check still needs (#876).
+KB_CONFIRMED=()
 
 record_stack_outcome() {
   if [ "$1" = "unknown" ]; then
     KB_UNCONFIRMED+=("$2")
+  else
+    KB_CONFIRMED+=("${2#"${PROJECT_NAME}-kb-"}")
   fi
   if [ -n "${TEARDOWN_OUTCOME_FILE:-}" ]; then
     printf '%s %s\n' "$1" "$2" >> "$TEARDOWN_OUTCOME_FILE"
@@ -106,15 +112,30 @@ delete_kb_stack "gamelift"
 delete_kb_stack "eks"
 delete_kb_stack "cost"
 
-# Clean up .env.local
+# Clean up .env.local. The deployment writes the GBAW_-prefixed IDs; the
+# unprefixed names are from older deployments. Remove both forms, but only for
+# the Knowledge Bases confirmed gone (#876).
 ENV_FILE="$(cd "$(dirname "$0")/../../backend" && pwd)/.env.local"
 if [ -f "$ENV_FILE" ]; then
-  sed -i.bak '/^GAMELIFT_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^EKS_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^COST_KB_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  sed -i.bak '/^KNOWLEDGE_BASE_ID=/d' "$ENV_FILE" 2>/dev/null || true
-  rm -f "$ENV_FILE.bak"
-  echo "✅ Cleaned up $ENV_FILE"
+  ENV_PATTERNS=()
+  for KB_NAME in "${KB_CONFIRMED[@]}"; do
+    KB_VAR=$(printf '%s' "$KB_NAME" | tr '[:lower:]' '[:upper:]')
+    ENV_PATTERNS+=("^(GBAW_)?${KB_VAR}_KB_ID=")
+  done
+  # The older single-Knowledge-Base ID goes only once every stack is gone.
+  if [ ${#KB_UNCONFIRMED[@]} -eq 0 ]; then
+    ENV_PATTERNS+=("^(GBAW_)?KNOWLEDGE_BASE_ID=")
+  fi
+  if [ ${#ENV_PATTERNS[@]} -gt 0 ]; then
+    ENV_REGEX=$(IFS='|'; printf '%s' "${ENV_PATTERNS[*]}")
+    if grep -Eq "$ENV_REGEX" "$ENV_FILE"; then
+      sed -E -i.bak "/$ENV_REGEX/d" "$ENV_FILE" && rm -f "$ENV_FILE.bak"
+      echo "✅ Removed Knowledge Base IDs from $ENV_FILE"
+    fi
+  fi
+  if [ ${#KB_UNCONFIRMED[@]} -gt 0 ]; then
+    echo "ℹ️  Kept the Knowledge Base IDs of the stacks not confirmed deleted"
+  fi
 fi
 
 echo ""
