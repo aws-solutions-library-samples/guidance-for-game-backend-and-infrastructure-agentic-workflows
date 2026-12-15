@@ -217,14 +217,16 @@ function Remove-GameAgent {
     Write-Host ''
 
     # ── Step 1.5: Knowledge Bases ──
-    # The helper reports each stack's outcome for the closing summary. If it
-    # fails outright, carry on with the rest of the teardown, as scripts/teardown.sh
+    # The helper adds each stack's outcome to $kbOutcomes as it goes, so the
+    # closing summary still names the stacks it reached if it then fails. On a
+    # failure, carry on with the rest of the teardown, as scripts/teardown.sh
     # does, and count the run as incomplete.
     Write-GameAgentStatus 'Step 1.5: Deleting Knowledge Bases...' -Type Info
+    $kbOutcomes = [System.Collections.Generic.List[object]]::new()
     try {
-        $kbOutcomes = @(Invoke-GameAgentKBTeardown -Region $Region -ProfileArgs $profileArgs -ProjectName $ProjectName)
+        $null = Invoke-GameAgentKBTeardown -Region $Region -ProfileArgs $profileArgs -ProjectName $ProjectName `
+            -Outcomes $kbOutcomes
     } catch {
-        $kbOutcomes = @()
         $kbHelperError = Get-FirstLine $_.Exception.Message
         if (-not $kbHelperError) { $kbHelperError = 'it failed without a message' }
         Write-GameAgentStatus "Knowledge Base teardown failed: $kbHelperError" -Type Error

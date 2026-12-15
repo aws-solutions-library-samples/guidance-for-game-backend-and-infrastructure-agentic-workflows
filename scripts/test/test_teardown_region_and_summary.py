@@ -979,6 +979,30 @@ class TeardownKnowledgeBaseEnvCleanupTests(_TeardownTestCase):
         self.assertFalse((self.tree / "backend" / ".env.local.bak").exists())
 
 
+class TeardownKnowledgeBaseEnvWriteFailureTests(_TeardownTestCase):
+    """A failed .env.local edit is reported, not claimed as a removal (#879 review)."""
+
+    def test_an_unwritable_env_file_is_reported_and_not_claimed(self) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can write to a read-only directory")
+        self.install_real_kb_helper()
+        backend = self.tree / "backend"
+        env_file = backend / ".env.local"
+        env_file.write_text("GBAW_COST_KB_ID=KBCOST0001\n", encoding="utf-8")
+        # sed -i writes a new file beside the original, so a read-only directory
+        # makes the edit fail.
+        backend.chmod(0o555)
+        self.addCleanup(backend.chmod, 0o755)
+
+        result = self.run_teardown(
+            region="us-west-2", existing_stacks=("game-agent-kb-cost",), kb_helper_only=True
+        )
+
+        self.assertNotIn("Removed Knowledge Base IDs", result.stdout)
+        self.assertIn("Could not remove the Knowledge Base IDs from", result.stdout)
+        self.assertEqual(env_file.read_text(encoding="utf-8"), "GBAW_COST_KB_ID=KBCOST0001\n")
+
+
 class TeardownStaticChecks(unittest.TestCase):
     def test_the_changed_scripts_have_valid_bash_syntax(self) -> None:
         for script in (TEARDOWN_SH, TEARDOWN_KB_SH):

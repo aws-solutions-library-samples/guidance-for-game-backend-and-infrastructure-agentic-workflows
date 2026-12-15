@@ -18,7 +18,9 @@ function Invoke-GameAgentKBTeardown {
         keeps the IDs a retry or a local check still needs (#876).
 
         Returns one object per stack, with KB, StackName and Outcome (deleted,
-        missing or unknown), for Remove-GameAgent's closing summary.
+        missing or unknown), for Remove-GameAgent's closing summary. Each object
+        is also added to -Outcomes as soon as that stack is done, so a caller
+        still has the stacks reached before an unexpected error.
     .PARAMETER Region
         The Region the stacks are in.
     .PARAMETER ProfileArgs
@@ -28,13 +30,16 @@ function Invoke-GameAgentKBTeardown {
     .PARAMETER EnvFile
         The environment file to remove Knowledge Base IDs from. Default:
         backend/.env.local in this repository.
+    .PARAMETER Outcomes
+        A list to add each stack's outcome to as it is reached.
     #>
     [CmdletBinding()]
     param(
         [string]$Region,
         [string[]]$ProfileArgs = @(),
         [string]$ProjectName = 'game-agent',
-        [string]$EnvFile
+        [string]$EnvFile,
+        [System.Collections.Generic.List[object]]$Outcomes
     )
 
     if (-not $EnvFile) {
@@ -94,8 +99,11 @@ function Invoke-GameAgentKBTeardown {
         return 'unknown'
     }
 
+    if ($null -eq $Outcomes) { $Outcomes = [System.Collections.Generic.List[object]]::new() }
     $outcomes = @(foreach ($kb in @('gamelift', 'eks', 'cost')) {
-        [pscustomobject]@{ KB = $kb; StackName = "$ProjectName-kb-$kb"; Outcome = (Remove-KBStack $kb) }
+        $outcome = [pscustomobject]@{ KB = $kb; StackName = "$ProjectName-kb-$kb"; Outcome = (Remove-KBStack $kb) }
+        $Outcomes.Add($outcome)
+        $outcome
     })
     $unconfirmed = @($outcomes | Where-Object { $_.Outcome -eq 'unknown' })
 
