@@ -225,6 +225,12 @@ Removes all Game Agent resources.
 - `-Region` - AWS region (default: "us-west-2")
 - `-Force` - Skip confirmation
 
+Before deleting anything, `Remove-GameAgent` reads the runtime ARN in
+`backend/.bedrock_agentcore.yaml`. If that ARN names a different Region from
+`-Region`, or the file cannot be read, the command stops with an error. The
+error names both Regions and the command to re-run. This matches the preflight
+in `scripts/teardown.sh`.
+
 **Example:**
 ```powershell
 Remove-GameAgent -Force
