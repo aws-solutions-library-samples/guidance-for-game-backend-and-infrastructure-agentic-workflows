@@ -25,11 +25,12 @@ KB_UNCONFIRMED=()
 # retry or a local check still needs (#876).
 KB_CONFIRMED=()
 
+# Usage: record_stack_outcome <deleted|missing|unknown> <stack name> <KB name>
 record_stack_outcome() {
   if [ "$1" = "unknown" ]; then
     KB_UNCONFIRMED+=("$2")
   else
-    KB_CONFIRMED+=("${2#"${PROJECT_NAME}-kb-"}")
+    KB_CONFIRMED+=("$3")
   fi
   if [ -n "${TEARDOWN_OUTCOME_FILE:-}" ]; then
     printf '%s %s\n' "$1" "$2" >> "$TEARDOWN_OUTCOME_FILE"
@@ -49,11 +50,11 @@ delete_kb_stack() {
   if ! LOOKUP=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" 2>&1); then
     if [[ "$LOOKUP" == *ValidationError* && "$LOOKUP" == *"does not exist"* ]]; then
       echo "⚠️  Stack $STACK_NAME does not exist, skipping"
-      record_stack_outcome missing "$STACK_NAME"
+      record_stack_outcome missing "$STACK_NAME" "$KB_NAME"
     else
       echo "❌ Could not determine whether $STACK_NAME exists - it was left in place"
       [ -n "$LOOKUP" ] && echo "   ${LOOKUP%%$'\n'*}"
-      record_stack_outcome unknown "$STACK_NAME"
+      record_stack_outcome unknown "$STACK_NAME" "$KB_NAME"
     fi
     return 0
   fi
@@ -86,22 +87,22 @@ delete_kb_stack() {
     --stack-name "$STACK_NAME" \
     --region "$REGION" 2>&1; then
     echo "✅ $KB_NAME KB torn down"
-    record_stack_outcome deleted "$STACK_NAME"
+    record_stack_outcome deleted "$STACK_NAME" "$KB_NAME"
   else
     # Verify it's actually gone. As with the first lookup, only CloudFormation's
     # explicit stack-does-not-exist answer proves that: a throttled or denied
     # re-check used to be read as a completed deletion (#869).
     if LOOKUP=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --region "$REGION" 2>&1); then
       echo "❌ $KB_NAME KB stack deletion failed - stack still exists!"
-      record_stack_outcome unknown "$STACK_NAME"
+      record_stack_outcome unknown "$STACK_NAME" "$KB_NAME"
       return 1
     elif [[ "$LOOKUP" == *ValidationError* && "$LOOKUP" == *"does not exist"* ]]; then
       echo "✅ $KB_NAME KB torn down (verified)"
-      record_stack_outcome deleted "$STACK_NAME"
+      record_stack_outcome deleted "$STACK_NAME" "$KB_NAME"
     else
       echo "❌ Could not verify that $STACK_NAME was deleted - it was not recorded as deleted"
       [ -n "$LOOKUP" ] && echo "   ${LOOKUP%%$'\n'*}"
-      record_stack_outcome unknown "$STACK_NAME"
+      record_stack_outcome unknown "$STACK_NAME" "$KB_NAME"
       return 1
     fi
   fi
@@ -129,8 +130,14 @@ if [ -f "$ENV_FILE" ]; then
   if [ ${#ENV_PATTERNS[@]} -gt 0 ]; then
     ENV_REGEX=$(IFS='|'; printf '%s' "${ENV_PATTERNS[*]}")
     if grep -Eq "$ENV_REGEX" "$ENV_FILE"; then
-      sed -E -i.bak "/$ENV_REGEX/d" "$ENV_FILE" && rm -f "$ENV_FILE.bak"
-      echo "✅ Removed Knowledge Base IDs from $ENV_FILE"
+      if sed -E -i.bak "/$ENV_REGEX/d" "$ENV_FILE"; then
+        rm -f "$ENV_FILE.bak"
+        echo "✅ Removed Knowledge Base IDs from $ENV_FILE"
+      else
+        # Leave any backup sed made: it may be the only complete copy.
+        echo "⚠️  Could not remove the Knowledge Base IDs from $ENV_FILE"
+        echo "   Remove the GBAW_*_KB_ID lines of the deleted Knowledge Bases by hand."
+      fi
     fi
   fi
   if [ ${#KB_UNCONFIRMED[@]} -gt 0 ]; then

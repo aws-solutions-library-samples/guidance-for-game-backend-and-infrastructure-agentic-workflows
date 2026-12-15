@@ -157,7 +157,7 @@ Describe 'Remove-GameAgent outcomes' {
         Mock -ModuleName GameAgent Write-Host { $script:Messages.Add("$Object") }
         Mock -ModuleName GameAgent Remove-Item { }
         Mock -ModuleName GameAgent Start-Sleep { }
-        Mock -ModuleName GameAgent Invoke-GameAgentKBTeardown { $script:KbOutcomes }
+        Mock -ModuleName GameAgent Invoke-GameAgentKBTeardown { foreach ($o in $script:KbOutcomes) { $Outcomes.Add($o) } }
         Mock -ModuleName GameAgent Invoke-GameAgentPromptTeardown { }
         # Step 6 finds no downloaded documentation, so it touches no real file.
         Mock -ModuleName GameAgent Test-Path { $false }
@@ -292,6 +292,17 @@ Describe 'Remove-GameAgent outcomes' {
         $script:Thrown | Should -Match 'Teardown incomplete'
         $script:AwsCalls | Should -Contain 'cloudformation delete-stack --stack-name game-agent-infrastructure --region eu-west-1'
         $script:Messages | Should -Contain '   Knowledge Base teardown: synthetic helper failure'
+    }
+
+    It 'Still names the Knowledge Base stacks the helper reached before it failed' {
+        Mock -ModuleName GameAgent Invoke-GameAgentKBTeardown {
+            $Outcomes.Add([pscustomobject]@{ KB = 'gamelift'; StackName = 'game-agent-kb-gamelift'; Outcome = 'deleted' })
+            throw 'synthetic helper failure'
+        }
+        Invoke-Teardown
+
+        $script:Thrown | Should -Match 'Teardown incomplete'
+        $script:Messages | Where-Object { $_ -like '   Stacks deleted:*' } | Should -Match 'game-agent-kb-gamelift'
     }
 
     It 'Reports a deployment state with no stack found as incomplete' {

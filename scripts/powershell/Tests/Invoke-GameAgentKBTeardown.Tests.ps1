@@ -128,4 +128,17 @@ Describe 'Invoke-GameAgentKBTeardown' {
         $script:Messages | Should -Contain 'Could not verify that game-agent-kb-cost was deleted - it was not recorded as deleted'
         $script:Messages | Should -Contain 'Knowledge Base teardown is incomplete!'
     }
+
+    It 'Adds each outcome to -Outcomes as it goes, so an unexpected error keeps the earlier ones' {
+        Mock Write-GameAgentStatus {
+            if ($Message -eq 'Deleting eks KB stack...') { throw 'synthetic failure' }
+            $script:Messages.Add($Message)
+        }
+        $collected = [System.Collections.Generic.List[object]]::new()
+
+        { Invoke-GameAgentKBTeardown -Region 'eu-west-1' -EnvFile $script:EnvFile -Outcomes $collected } |
+            Should -Throw '*synthetic failure*'
+        $collected | ForEach-Object StackName | Should -Be @('game-agent-kb-gamelift')
+        $collected[0].Outcome | Should -Be 'deleted'
+    }
 }
