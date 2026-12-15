@@ -231,6 +231,16 @@ Before deleting anything, `Remove-GameAgent` reads the runtime ARN in
 error names both Regions and the command to re-run. This matches the preflight
 in `scripts/teardown.sh`.
 
+A resource counts as gone only on an explicit not-found answer or a confirmed
+deletion, as in `scripts/teardown.sh`. A stack lookup, AgentCore deletion or
+orphan listing that fails for another reason, such as `AccessDenied` or
+throttling, leaves that resource unconfirmed. An unconfirmed runtime or Memory
+deletion keeps `backend/.bedrock_agentcore.yaml` for a retry, and Knowledge
+Base IDs are removed from `backend/.env.local` only for stacks confirmed
+deleted or missing. The closing summary lists what was deleted, what was not
+found and what could not be confirmed. If anything is unconfirmed, the command
+ends with a terminating error instead of the success message.
+
 **Example:**
 ```powershell
 Remove-GameAgent -Force

@@ -6,6 +6,13 @@ function Remove-GameAgent {
         Full teardown matching teardown.sh: security (with bucket cleanup),
         observability, KBs, prompts, frontend, guardrails, AgentCore Runtime + Memory,
         orphaned resources, base infrastructure, access logs bucket, KB docs.
+
+        A resource counts as gone only on an explicit not-found answer or a
+        confirmed deletion. A stack lookup, AgentCore deletion or orphan listing
+        that fails for any other reason leaves that resource unconfirmed. The
+        closing summary lists what was deleted, what was not found and what could
+        not be confirmed, and an unconfirmed result ends in a terminating error
+        instead of the success message (#874).
     .PARAMETER ProjectName
         Project name used during deployment. Default: "game-agent".
     .PARAMETER Region
@@ -30,7 +37,6 @@ function Remove-GameAgent {
     $ErrorActionPreference = 'Stop'
     $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
     $backendPath = Join-Path $repoRoot 'backend'
-    $uiPath = Join-Path $repoRoot 'ui'
 
     # Resolve profile
     $resolved = Resolve-GameAgentProfile -Profile $Profile
@@ -43,6 +49,24 @@ function Remove-GameAgent {
     # down a mixture of two Regions.
     $agentcoreState = Join-Path $backendPath '.bedrock_agentcore.yaml'
     $null = Assert-GameAgentTeardownRegion -StatePath $agentcoreState -Region $Region
+    $deploymentStateFound = Test-Path -LiteralPath $agentcoreState -PathType Leaf
+
+    # What each step really found, so the closing summary cannot report a partial
+    # teardown as a complete one (#854, #874). Unknown stacks are those whose
+    # lookup itself failed; unknown AgentCore resources are those whose deletion
+    # failed for a reason other than ResourceNotFound. Neither is known to be
+    # gone, so either makes the run incomplete. Mirrors scripts/teardown.sh.
+    $deletedStacks = [System.Collections.Generic.List[string]]::new()
+    $missingStacks = [System.Collections.Generic.List[string]]::new()
+    $unknownStacks = [System.Collections.Generic.List[string]]::new()
+    $unknownAgentCore = [System.Collections.Generic.List[string]]::new()
+    $uncheckedOrphans = [System.Collections.Generic.List[string]]::new()
+    $agentcoreOutcome = 'none'
+    $memoryOutcome = 'none'
+    $agentcoreStateKept = $false
+    $kbHelperError = ''
+    $runtimeId = ''
+    $memoryId = ''
 
     function Invoke-Aws {
         param([Parameter(ValueFromRemainingArguments)][string[]]$AwsArgs)
@@ -52,26 +76,91 @@ function Remove-GameAgent {
         return $result
     }
 
+    function Get-FirstLine {
+        param($Output)
+        $line = @(($Output | Out-String) -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -First 1)
+        return "$($line -join '')".Trim()
+    }
+
+    # Returns $true only when the stack is present. An absent stack is recorded
+    # as not found; a stack whose lookup failed is reported, left in place and
+    # recorded as unchecked.
+    function Test-Stack {
+        param([string]$StackName)
+        $lookup = Get-GameAgentStackState -StackName $StackName -Region $Region -ProfileArgs $profileArgs
+        if ($lookup.State -eq 'present') { return $true }
+        if ($lookup.State -eq 'absent') {
+            Write-GameAgentStatus "Stack not found (already deleted): $StackName" -Type Info
+            $missingStacks.Add($StackName)
+            return $false
+        }
+        Write-GameAgentStatus "Could not determine whether $StackName exists - it was left in place" -Type Error
+        if ($lookup.Error) { Write-Host "   $($lookup.Error)" }
+        $unknownStacks.Add($StackName)
+        return $false
+    }
+
+    # Deletes a stack Test-Stack found and waits for the deletion. A failed
+    # deletion or wait throws, ending the teardown before the success message.
+    function Remove-PresentStack {
+        param([string]$StackName)
+        Write-GameAgentStatus "Deleting stack: $StackName..." -Type Warning
+        Invoke-Aws cloudformation delete-stack --stack-name $StackName --region $Region | Out-Null
+        Write-GameAgentStatus "Waiting for stack deletion: $StackName..." -Type Info
+        Invoke-Aws cloudformation wait stack-delete-complete --stack-name $StackName --region $Region | Out-Null
+        Write-GameAgentStatus "Stack deleted: $StackName" -Type Success
+        $deletedStacks.Add($StackName)
+    }
+
     # Helper: delete a CFN stack with wait
     function Remove-Stack {
         param([string]$StackName)
-        $exists = & aws cloudformation describe-stacks --stack-name $StackName --region $Region @profileArgs 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-GameAgentStatus "Stack not found (already deleted): $StackName" -Type Info
-            return
-        }
-        Write-GameAgentStatus "Deleting stack: $StackName..." -Type Warning
-        Invoke-Aws cloudformation delete-stack --stack-name $StackName --region $Region
-        Write-GameAgentStatus "Waiting for stack deletion: $StackName..." -Type Info
-        Invoke-Aws cloudformation wait stack-delete-complete --stack-name $StackName --region $Region
-        Write-GameAgentStatus "Stack deleted: $StackName" -Type Success
+        if (Test-Stack $StackName) { Remove-PresentStack $StackName }
     }
 
-    # Helper: check if stack exists (returns bool)
-    function Test-Stack {
-        param([string]$StackName)
-        & aws cloudformation describe-stacks --stack-name $StackName --region $Region @profileArgs 2>$null | Out-Null
-        return ($LASTEXITCODE -eq 0)
+    # Runs one bedrock-agentcore-control deletion and returns deleted, gone or
+    # unknown. Only an explicit ResourceNotFound answer means the resource is
+    # already gone: an AccessDenied, throttled or conflicting deletion is not.
+    # An unknown deletion is recorded and makes the run incomplete.
+    function Remove-AgentCoreResource {
+        param([string]$Label, [string[]]$OperationArgs)
+        $output = & aws bedrock-agentcore-control @OperationArgs --region $Region @profileArgs 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-GameAgentStatus "$Label deleted" -Type Success
+            return 'deleted'
+        }
+        if (($output | Out-String) -match 'ResourceNotFound') {
+            Write-GameAgentStatus "$Label was already deleted" -Type Info
+            return 'gone'
+        }
+        $unknownAgentCore.Add($Label)
+        Write-GameAgentStatus "Could not delete $Label - it may still exist" -Type Error
+        $firstLine = Get-FirstLine $output
+        if ($firstLine) { Write-Host "   $firstLine" }
+        return 'unknown'
+    }
+
+    # Looks up the runtime and returns present, gone or unknown. Only an explicit
+    # ResourceNotFound answer confirms it is gone.
+    function Get-RuntimeState {
+        param([string]$Id)
+        $output = & aws bedrock-agentcore-control get-agent-runtime --agent-runtime-id $Id --region $Region @profileArgs 2>&1
+        if ($LASTEXITCODE -eq 0) { return [pscustomobject]@{ State = 'present'; Error = '' } }
+        if (($output | Out-String) -match 'ResourceNotFound') { return [pscustomobject]@{ State = 'gone'; Error = '' } }
+        return [pscustomobject]@{ State = 'unknown'; Error = (Get-FirstLine $output) }
+    }
+
+    # Lists the AgentCore resources a JMESPath query selects. Listed is $false when
+    # the listing itself failed: that is not proof nothing was left behind.
+    function Get-AgentCoreIds {
+        param([string]$Operation, [string]$Query)
+        $output = @(& aws bedrock-agentcore-control $Operation --region $Region @profileArgs --query $Query --output text 2>&1)
+        if ($LASTEXITCODE -ne 0) {
+            return [pscustomobject]@{ Listed = $false; Ids = @(); Error = (Get-FirstLine $output) }
+        }
+        $stdout = $output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }
+        $ids = @(($stdout | Out-String) -split '\s+' | Where-Object { $_ -and $_ -ne 'None' })
+        return [pscustomobject]@{ Listed = $true; Ids = $ids; Error = '' }
     }
 
     Write-Host ''
@@ -100,7 +189,7 @@ function Remove-GameAgent {
 
         # Empty CloudTrail logs bucket (versioned)
         $ctBucket = "$ProjectName-cloudtrail-logs-$accountId-$Region"
-        $bucketExists = & aws s3api head-bucket --bucket $ctBucket @profileArgs 2>&1
+        $null = & aws s3api head-bucket --bucket $ctBucket @profileArgs 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-GameAgentStatus "Emptying CloudTrail logs bucket (versioned)..." -Type Info
             while ($true) {
@@ -118,9 +207,7 @@ function Remove-GameAgent {
                 if (-not $versions.IsTruncated) { break }
             }
         }
-        Remove-Stack "$ProjectName-security"
-    } else {
-        Write-GameAgentStatus 'Security stack not found' -Type Info
+        Remove-PresentStack "$ProjectName-security"
     }
     Write-Host ''
 
@@ -130,8 +217,25 @@ function Remove-GameAgent {
     Write-Host ''
 
     # ── Step 1.5: Knowledge Bases ──
+    # The helper reports each stack's outcome for the closing summary. If it
+    # fails outright, carry on with the rest of the teardown, as scripts/teardown.sh
+    # does, and count the run as incomplete.
     Write-GameAgentStatus 'Step 1.5: Deleting Knowledge Bases...' -Type Info
-    Invoke-GameAgentKBTeardown -Region $Region -ProfileArgs $profileArgs -ProjectName $ProjectName
+    try {
+        $kbOutcomes = @(Invoke-GameAgentKBTeardown -Region $Region -ProfileArgs $profileArgs -ProjectName $ProjectName)
+    } catch {
+        $kbOutcomes = @()
+        $kbHelperError = Get-FirstLine $_.Exception.Message
+        if (-not $kbHelperError) { $kbHelperError = 'it failed without a message' }
+        Write-GameAgentStatus "Knowledge Base teardown failed: $kbHelperError" -Type Error
+    }
+    foreach ($kbOutcome in $kbOutcomes) {
+        switch ($kbOutcome.Outcome) {
+            'deleted' { $deletedStacks.Add($kbOutcome.StackName) }
+            'missing' { $missingStacks.Add($kbOutcome.StackName) }
+            default { $unknownStacks.Add($kbOutcome.StackName) }
+        }
+    }
     Write-Host ''
 
     # ── Step 1.6: Managed Prompts ──
@@ -155,70 +259,113 @@ function Remove-GameAgent {
     $env:AWS_REGION = $Region
     Push-Location $backendPath
     try {
-        $agentcoreConfig = Join-Path $backendPath '.bedrock_agentcore.yaml'
-        if (Test-Path $agentcoreConfig) {
-            $runtimeArn = ((yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' .bedrock_agentcore.yaml 2>$null) | Out-String).Trim()
+        if ($deploymentStateFound) {
+            $runtimeArn = ((yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' $agentcoreState 2>$null) | Out-String).Trim()
             $runtimeId = if ($runtimeArn -and $runtimeArn -ne 'null') { $runtimeArn.Split('/')[-1] } else { '' }
-            $memoryId = ((yq eval '.agents.gameagentruntime.memory.memory_id' .bedrock_agentcore.yaml 2>$null) | Out-String).Trim()
+            $memoryId = ((yq eval '.agents.gameagentruntime.memory.memory_id' $agentcoreState 2>$null) | Out-String).Trim()
+            if ($memoryId -eq 'null') { $memoryId = '' }
 
             # Delete Memory first
-            if ($memoryId -and $memoryId -ne 'null') {
+            if ($memoryId) {
                 Write-GameAgentStatus "Deleting AgentCore Memory: $memoryId" -Type Info
-                try { Invoke-Aws bedrock-agentcore-control delete-memory --memory-id $memoryId --region $Region | Out-Null; Write-GameAgentStatus 'Memory deleted' -Type Success }
-                catch { Write-GameAgentStatus 'Memory already deleted or not found' -Type Warning }
+                $memoryOutcome = Remove-AgentCoreResource "AgentCore Memory $memoryId" @('delete-memory', '--memory-id', $memoryId)
+            } else {
+                Write-GameAgentStatus 'No memory ID found in configuration' -Type Warning
             }
 
-            # Delete Runtime
+            # Delete Runtime. agentcore destroy reports failure through its exit
+            # status, which a try/catch never sees; check it, then verify the
+            # runtime directly.
             Write-GameAgentStatus "Deleting AgentCore Runtime: $runtimeId" -Type Info
-            try { uv run agentcore destroy --force --delete-ecr-repo }
-            catch { Write-GameAgentStatus 'Runtime already deleted or not found' -Type Warning }
+            $destroyFailed = $false
+            try {
+                & uv run agentcore destroy --force --delete-ecr-repo | Out-Host
+                if ($LASTEXITCODE -ne 0) { $destroyFailed = $true }
+            } catch {
+                $destroyFailed = $true
+            }
+            if ($destroyFailed) {
+                Write-GameAgentStatus 'agentcore destroy failed - verifying the runtime directly' -Type Warning
+            }
 
-            # Wait for runtime deletion
-            if ($runtimeId -and $runtimeId -ne 'null') {
+            # Wait for runtime deletion. Only an explicit ResourceNotFound answer
+            # confirms it: an AccessDenied lookup used to read as "deleted", and
+            # the state file was then removed, leaving nothing to retry with.
+            if ($runtimeId) {
                 Write-GameAgentStatus 'Waiting for AgentCore Runtime deletion...' -Type Info
                 $maxWait = 300; $elapsed = 0
-                while ($elapsed -lt $maxWait) {
-                    & aws bedrock-agentcore-control get-agent-runtime --agent-runtime-id $runtimeId --region $Region @profileArgs 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) { Write-GameAgentStatus 'AgentCore Runtime deleted' -Type Success; break }
+                $lookup = Get-RuntimeState $runtimeId
+                while ($lookup.State -eq 'present' -and $elapsed -lt $maxWait) {
                     Write-Host "   Still deleting... (${elapsed}s elapsed)"
                     Start-Sleep -Seconds 10; $elapsed += 10
+                    $lookup = Get-RuntimeState $runtimeId
                 }
-                if ($elapsed -ge $maxWait) { Write-GameAgentStatus "Runtime deletion timeout after ${maxWait}s" -Type Warning }
+                if ($lookup.State -eq 'gone') {
+                    Write-GameAgentStatus 'AgentCore Runtime deleted' -Type Success
+                } elseif ($lookup.State -eq 'present') {
+                    $agentcoreOutcome = 'unknown'
+                    Write-GameAgentStatus "Runtime deletion timeout after ${maxWait}s" -Type Warning
+                    Write-Host "   The runtime still answers in $Region, so it was not deleted"
+                } elseif ($destroyFailed) {
+                    # Both the deletion and its verification failed, so nothing
+                    # here says the runtime is gone.
+                    $agentcoreOutcome = 'unknown'
+                    Write-GameAgentStatus "Could not verify that AgentCore Runtime $runtimeId was deleted" -Type Error
+                    if ($lookup.Error) { Write-Host "   $($lookup.Error)" }
+                } else {
+                    Write-GameAgentStatus 'AgentCore Runtime deleted' -Type Success
+                }
             }
 
-            Remove-Item $agentcoreConfig -ErrorAction SilentlyContinue
+            # The state file names the runtime and the Memory a retry needs, so
+            # keep it whenever either deletion was not confirmed (#854, #868).
+            if ($agentcoreOutcome -eq 'unknown' -or $unknownAgentCore.Count -gt 0) {
+                $agentcoreStateKept = $true
+                Write-GameAgentStatus 'Keeping .bedrock_agentcore.yaml so the teardown can be retried' -Type Info
+            } else {
+                Remove-Item -LiteralPath $agentcoreState -ErrorAction SilentlyContinue
+            }
         } else {
             Write-GameAgentStatus 'No runtime configuration found' -Type Warning
         }
 
         # ── Step 4b: Orphaned resources ──
+        # A runtime or Memory already DELETING is skipped: its deletion was
+        # already requested (Step 4's Memory usually is), and a second request
+        # can be refused with a ConflictException that is not a failure.
         Write-GameAgentStatus 'Checking for orphaned AgentCore resources...' -Type Info
-        $orphanRuntimes = (& aws bedrock-agentcore-control list-agent-runtimes --region $Region @profileArgs `
-            --query "agentRuntimes[?starts_with(agentRuntimeName, ``gameagent``)].agentRuntimeId" --output text 2>$null) | Out-String
-        $orphanRuntimes = $orphanRuntimes.Trim()
-        if ($orphanRuntimes) {
-            foreach ($rid in ($orphanRuntimes -split '\s+')) {
-                if ($rid) {
-                    Write-GameAgentStatus "Deleting orphaned runtime: $rid" -Type Info
-                    try { Invoke-Aws bedrock-agentcore-control delete-agent-runtime --agent-runtime-id $rid --region $Region | Out-Null }
-                    catch { Write-GameAgentStatus "Could not delete runtime $rid" -Type Warning }
-                }
-            }
-        }
-
-        $orphanMemories = (& aws bedrock-agentcore-control list-memories --region $Region @profileArgs `
-            --query "memories[?starts_with(id, ``gameagent``)].id" --output text 2>$null) | Out-String
-        $orphanMemories = $orphanMemories.Trim()
-        if ($orphanMemories) {
-            foreach ($mid in ($orphanMemories -split '\s+')) {
-                if ($mid) {
-                    Write-GameAgentStatus "Deleting orphaned memory: $mid" -Type Info
-                    try { Invoke-Aws bedrock-agentcore-control delete-memory --memory-id $mid --region $Region | Out-Null }
-                    catch { Write-GameAgentStatus "Could not delete memory $mid" -Type Warning }
-                }
+        $orphanRuntimes = Get-AgentCoreIds 'list-agent-runtimes' `
+            'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`) && status != `DELETING`].agentRuntimeId'
+        if ($orphanRuntimes.Listed) {
+            foreach ($rid in $orphanRuntimes.Ids) {
+                # Step 4 already reported this runtime's unconfirmed deletion.
+                if ($rid -eq $runtimeId -and $agentcoreOutcome -eq 'unknown') { continue }
+                Write-GameAgentStatus "Deleting orphaned runtime: $rid" -Type Info
+                $null = Remove-AgentCoreResource "orphaned AgentCore Runtime $rid" @('delete-agent-runtime', '--agent-runtime-id', $rid)
             }
         } else {
-            Write-GameAgentStatus 'No orphaned memories found' -Type Success
+            $uncheckedOrphans.Add('runtimes')
+            Write-GameAgentStatus 'Could not list AgentCore runtimes, so orphaned runtimes were not checked' -Type Error
+            if ($orphanRuntimes.Error) { Write-Host "   $($orphanRuntimes.Error)" }
+        }
+
+        $orphanMemories = Get-AgentCoreIds 'list-memories' `
+            'memories[?starts_with(id, `gameagent`) && status != `DELETING`].id'
+        if ($orphanMemories.Listed) {
+            if ($orphanMemories.Ids.Count -gt 0) {
+                foreach ($mid in $orphanMemories.Ids) {
+                    # Step 4 already reported this Memory's failed deletion.
+                    if ($mid -eq $memoryId -and $memoryOutcome -eq 'unknown') { continue }
+                    Write-GameAgentStatus "Deleting orphaned memory: $mid" -Type Info
+                    $null = Remove-AgentCoreResource "orphaned AgentCore Memory $mid" @('delete-memory', '--memory-id', $mid)
+                }
+            } else {
+                Write-GameAgentStatus 'No orphaned memories found' -Type Success
+            }
+        } else {
+            $uncheckedOrphans.Add('memories')
+            Write-GameAgentStatus 'Could not list AgentCore memories, so orphaned memories were not checked' -Type Error
+            if ($orphanMemories.Error) { Write-Host "   $($orphanMemories.Error)" }
         }
     } finally { Pop-Location }
     Write-Host ''
@@ -228,7 +375,7 @@ function Remove-GameAgent {
 
     # Delete access logs bucket (has DeletionPolicy: Retain)
     $accessLogsBucket = "$ProjectName-access-logs-$accountId-$Region"
-    $bucketCheck = & aws s3api head-bucket --bucket $accessLogsBucket @profileArgs 2>&1
+    $null = & aws s3api head-bucket --bucket $accessLogsBucket @profileArgs 2>&1
     if ($LASTEXITCODE -eq 0) {
         Write-GameAgentStatus "Deleting access logs bucket: $accessLogsBucket" -Type Info
         try { Invoke-Aws s3 rb "s3://$accessLogsBucket" --force --region $Region | Out-Null }
@@ -257,14 +404,70 @@ function Remove-GameAgent {
         Write-GameAgentStatus 'Removed scraper cache' -Type Success
     }
 
+    # ── Summary ──
+    # A resource whose state could not be established may still be running and
+    # billing, so the run is incomplete however much else succeeded.
+    $teardownIncomplete = $unknownStacks.Count -gt 0 -or $agentcoreOutcome -eq 'unknown' -or
+        $unknownAgentCore.Count -gt 0 -or $uncheckedOrphans.Count -gt 0 -or [bool]$kbHelperError
+
     Write-Host ''
-    Write-Host ('=' * 60) -ForegroundColor Green
-    Write-GameAgentStatus 'Teardown completed successfully!' -Type Success
-    Write-Host ('=' * 60) -ForegroundColor Green
+    if ($teardownIncomplete) {
+        Write-Host ('=' * 60) -ForegroundColor Red
+        Write-GameAgentStatus 'Game Agent teardown is incomplete!' -Type Warning
+        Write-Host ('=' * 60) -ForegroundColor Red
+        if ($deletedStacks.Count -gt 0) { Write-Host "   Stacks deleted: $($deletedStacks -join ' ')" }
+        if ($unknownStacks.Count -gt 0) {
+            Write-Host "   Stacks that could not be checked: $($unknownStacks -join ' ')"
+            Write-Host '   Those lookups failed, so the stacks are not known to be gone.'
+        }
+        if ($agentcoreOutcome -eq 'unknown') { Write-Host '   AgentCore Runtime: the deletion could not be confirmed.' }
+        if ($unknownAgentCore.Count -gt 0) {
+            Write-Host '   AgentCore resources that could not be deleted:'
+            foreach ($resource in $unknownAgentCore) { Write-Host "     - $resource" }
+        }
+        if ($kbHelperError) { Write-Host "   Knowledge Base teardown: $kbHelperError" }
+        foreach ($kind in $uncheckedOrphans) {
+            Write-Host "   Orphaned AgentCore $kind could not be listed, so they were not checked."
+        }
+        if ($agentcoreStateKept) {
+            Write-Host '   backend/.bedrock_agentcore.yaml was kept so the teardown can be retried.'
+        }
+        if ($missingStacks.Count -gt 0) { Write-Host "   Stacks not found: $($missingStacks -join ' ')" }
+        Write-Host ''
+        Write-Host '   Fix the cause, re-run the teardown, then check the account.'
+    } elseif ($deletedStacks.Count -gt 0) {
+        Write-Host ('=' * 60) -ForegroundColor Green
+        Write-GameAgentStatus 'Teardown completed successfully!' -Type Success
+        Write-Host ('=' * 60) -ForegroundColor Green
+        Write-Host "   Stacks deleted: $($deletedStacks -join ' ')"
+        if ($missingStacks.Count -gt 0) { Write-Host "   Stacks not found: $($missingStacks -join ' ')" }
+    } elseif ($deploymentStateFound) {
+        # A deployment state existed, so Step 4 tore down the AgentCore
+        # resources it recorded, yet not one stack matched. That is a partial
+        # teardown and must not read as a complete one (#854).
+        $teardownIncomplete = $true
+        Write-Host ('=' * 60) -ForegroundColor Red
+        Write-GameAgentStatus 'Game Agent teardown is incomplete!' -Type Warning
+        Write-Host ('=' * 60) -ForegroundColor Red
+        Write-Host "   No Game Agent stack was found in $Region."
+        Write-Host "   Stacks not found: $($missingStacks -join ' ')"
+        Write-Host '   A deployment state file was present, so the AgentCore resources it'
+        Write-Host '   recorded were torn down.'
+        Write-Host ''
+        Write-Host '   If the stacks were deployed to another Region, tear that Region down too:'
+        Write-Host '     Remove-GameAgent -Region <deployment region>'
+    } else {
+        Write-GameAgentStatus "Nothing to tear down: no Game Agent stack was found in $Region" -Type Info
+        Write-Host '   and there was no deployment state file.'
+    }
     Write-Host ''
     Write-Host 'Account-wide resources preserved:' -ForegroundColor Cyan
     Write-Host '  - /aws/spans (CloudWatch Transaction Search log group)'
     Write-Host '  - CloudWatch Transaction Search configuration'
     Write-Host '  - X-Ray resource policies'
     Write-Host ''
+
+    if ($teardownIncomplete) {
+        throw 'Teardown incomplete - review the summary above'
+    }
 }
