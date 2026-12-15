@@ -61,10 +61,13 @@ function Invoke-GameAgentKBTeardown {
     # Knowledge Bases (#876).
     if ($confirmedGone.Count -gt 0 -and (Test-Path $envFile)) {
         $names = @($confirmedGone | ForEach-Object { $_.ToUpperInvariant() })
+        $patterns = @("^(GBAW_)?($($names -join '|'))_KB_ID=")
         # The legacy single-KB name belongs to no one stack, so it goes only once
-        # every stack is confirmed gone.
-        if ($unconfirmed.Count -eq 0) { $names += 'KNOWLEDGE_BASE' }
-        $pattern = "^(GBAW_)?($($names -join '|'))_KB_ID="
+        # every stack is confirmed gone. It is KNOWLEDGE_BASE_ID, not
+        # KNOWLEDGE_BASE_KB_ID: the KNOWLEDGE_BASE alternative this pattern used
+        # to carry matched no name either script writes.
+        if ($unconfirmed.Count -eq 0) { $patterns += '^(GBAW_)?KNOWLEDGE_BASE_ID=' }
+        $pattern = $patterns -join '|'
 
         $content = @(Get-Content $envFile)
         $kept = @($content | Where-Object { $_ -notmatch $pattern })
