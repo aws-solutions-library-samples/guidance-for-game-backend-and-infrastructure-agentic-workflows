@@ -1,5 +1,8 @@
 # E0 Synchronous-Observation Latency Validation (issue #412)
 
+Other evidence in this directory:
+[Greenlight policy on a disposable AgentCore Gateway (#882)](greenlight-gateway-policy-spike-2026-12-16.md).
+
 This directory holds the **disposable** validation spike for the intended E1
 synchronous GameLift observation. It produced the measured evidence for the
 latency acceptance gate that previously kept
