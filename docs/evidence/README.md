@@ -1,9 +1,13 @@
-# E0 Synchronous-Observation Latency Validation (issue #412)
+# Evidence
 
-Other evidence in this directory:
-[Greenlight policy on a disposable AgentCore Gateway (#882)](greenlight-gateway-policy-spike-2026-12-16.md).
+This directory holds evidence from disposable validation spikes:
 
-This directory holds the **disposable** validation spike for the intended E1
+- E0 synchronous-observation latency (issue #412): this page.
+- [Greenlight policy on a disposable AgentCore Gateway (#882)](greenlight-gateway-policy-spike-2026-12-16.md).
+
+## E0 Synchronous-Observation Latency Validation (issue #412)
+
+This record covers the **disposable** validation spike for the intended E1
 synchronous GameLift observation. It produced the measured evidence for the
 latency acceptance gate that previously kept
 [ADR 0005](../adr/0005-persist-operations-and-recover-workflows.md) in
@@ -16,7 +20,7 @@ Nothing here deploys production infrastructure, grants provider write
 permissions, or enables operations. Every provider call is read-only
 (`describe`/`list`).
 
-## The exact E1 observation
+### The exact E1 observation
 
 Inside one API Gateway HTTP API request, the E1 observation performs, in order:
 
@@ -39,7 +43,7 @@ Inside one API Gateway HTTP API request, the E1 observation performs, in order:
 
 Model inference is explicitly excluded.
 
-## Budgets and deadline enforcement
+### Budgets and deadline enforcement
 
 The API Gateway HTTP API **integration timeout has a documented ceiling of 30
 seconds and cannot be raised** (see
@@ -76,7 +80,7 @@ typed retryable error is raised, and no partial observation is ever returned as
 success. These numbers are the spike's declared assumptions; the implementing
 issue may tighten them.
 
-## Persistence modes and the disposable table
+### Persistence modes and the disposable table
 
 The harness's original default persistence callable was a **no-op**: a live
 provider-read measurement showed it measured only canonical serialization, not a
@@ -94,7 +98,7 @@ The evidence document states the **actual** mode in
 mode. **Synchronous acceptance is denied unless the run used the real
 transactional mode AND the sample was clean** (`evaluation.rule` records this).
 
-### What the real mode writes (synthetic only)
+#### What the real mode writes (synthetic only)
 
 For each sample, in **one** `TransactWriteItems` call, the harness writes exactly
 two items with conditional no-replacement semantics:
@@ -113,7 +117,7 @@ and it issues **no read and no `Scan`** — only conditional puts. The persisten
 deadline is enforced on the injected clock; a slow write fails closed with the
 typed retryable `PROVIDER_UNAVAILABLE` error.
 
-### Minimal table contract
+#### Minimal table contract
 
 The `--persistence-table` must be a **disposable, task-owned** table you create
 and delete for this measurement. Minimal contract:
@@ -133,7 +137,7 @@ key, and access logging/metrics are required for the final production operations
 table (ADR 0005) and are provisioned and reviewed separately — they are out of
 scope for this disposable spike.**
 
-### Safe creation and cleanup (non-production account)
+#### Safe creation and cleanup (non-production account)
 
 Create the disposable table (on-demand, PK/SK, optional TTL):
 
@@ -163,7 +167,7 @@ aws dynamodb delete-table \
 Deleting a disposable table you created for this spike is safe; do not point
 `--persistence-table` at any shared or production table.
 
-## Concurrency arrival model
+### Concurrency arrival model
 
 The harness measures under a **closed-loop** arrival model: `--concurrency`
 worker threads each issue observations back-to-back with zero think time, a new
@@ -174,7 +178,7 @@ stand-in for the single-request synchronous path; declaring the model is what
 gives the measured percentile a defensible meaning. The model is recorded in the
 evidence document at `assumptions.arrival_model`.
 
-## Acceptance rule
+### Acceptance rule
 
 > **Synchronous accepted** iff the run used the **real DynamoDB transactional
 > persistence mode** (`evaluation.persistence_acceptable == true`) **and** the
@@ -195,7 +199,7 @@ forbids (via `additionalProperties: false`) any field that could carry an
 account id, fleet id, ARN, credential, or provider payload. The measured fleet
 appears only as a non-reversible short hash (`target_ref`).
 
-## Reproducing the measurement (read-only)
+### Reproducing the measurement (read-only)
 
 Prerequisites: read-only credentials for a **non-production** account with at
 least one **classic** GameLift fleet, and `uv`. Run all commands from the
@@ -229,7 +233,7 @@ python3 scripts/check_public_content.py docs/evidence/e0-latency-<YYYY-MM-DD>.js
 python3 scripts/check_public_content.py
 ```
 
-## Status: measurement complete — ADR 0005 Accepted
+### Status: measurement complete — ADR 0005 Accepted
 
 **The harness and its full test suite are complete and green, and a
 representative live measurement has been produced, reviewed, and independently
@@ -242,7 +246,7 @@ The measurement ran the real **DynamoDB transactional** persistence mode over a
 concurrency 4 under the declared closed-loop arrival model, against one classic
 GameLift fleet in a non-production account.
 
-### Accepted sample and percentiles (public-safe)
+#### Accepted sample and percentiles (public-safe)
 
 | Field | Value |
 |---|---|
@@ -267,7 +271,7 @@ The measured **p99 of 403.194 ms** clears the **27.0 s acceptance ceiling**
 (`persistence_acceptable AND clean_run AND p99 ≤ ceiling`) evaluates to
 accepted.
 
-### Assumptions and caveats retained
+#### Assumptions and caveats retained
 
 This measurement validates the **latency claim only**, under these declared
 conditions — they remain in force and are recorded in the evidence document:
