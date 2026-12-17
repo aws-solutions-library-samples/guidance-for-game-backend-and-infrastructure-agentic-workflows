@@ -19,7 +19,8 @@ enforcement. Greenlight reports the property as **Verified, assuming a called
 `get_capacity_change_approval` passed**: the proof trusts the approval tool's
 answer. That is the intended trust boundary. Our own validation and approval
 code stays authoritative, and the Gateway policy is a second, external check
-(ADR 0003, ADR 0008).
+([ADR 0003](../adr/0003-isolate-provider-writes.md),
+[ADR 0008](../adr/0008-hand-off-chat-proposals-to-direct-approval.md)).
 
 ## Setup
 
@@ -92,7 +93,7 @@ and change, in the same session and within 24 hours, was `approved: true`.
 | A capacity change happens only after a matching `approved: true` earlier in the session | Verified, assuming a called `get_capacity_change_approval` passed |
 | A capacity change can follow a lookup whose only answer was `approved: false` | Verified: never |
 | A capacity change can follow a matching approval | Allowed, confirmed by replay |
-| Replay of 45 recorded calls | Denied exactly the 12 expected calls; allowed every approved change and every lookup |
+| Replay of 45 recorded calls | Denied exactly the 12 expected calls: no lookup, `approved: false`, mismatched change, and cross-session, in each of 3 recorded rounds. Allowed every approved change and every lookup |
 
 The property's listed assumptions are:
 
@@ -116,6 +117,10 @@ These calls ran with the engine in `ENFORCE`. Each scenario used its own session
 | Approval for +1, then -1 | deny | Denied |
 | Approval in one session, change in another | deny | Denied |
 | No policy session header | reject | Rejected (`-32006`, "sessionId is required when temporal policies are enabled") |
+
+There is no live row for a different fleet. The Lambda and its IAM policy accept
+only the one spike fleet, so that case is covered by the property check and by
+policy 2's `input.fleet_id` match, not by a live call.
 
 ## Findings
 
