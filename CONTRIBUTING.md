@@ -58,6 +58,12 @@ Also remove any `Co-authored-by` trailer that names an `@local` address (`git re
 GitHub provides additional document on [forking a repository](https://help.github.com/articles/fork-a-repo/) and
 [creating a pull request](https://help.github.com/articles/creating-a-pull-request/).
 
+## Maintainers
+
+How pull requests are reviewed and merged, how issues are labeled, and which
+repository settings need an admin are described in
+[docs/MAINTAINING.md](docs/MAINTAINING.md).
+
 ## Finding contributions to work on
 
 Looking at the existing issues is a great way to find something to contribute on. As our projects, by default, use the default
