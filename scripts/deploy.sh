@@ -1512,7 +1512,7 @@ fi
 # VPC created for the frontend (06-frontend-network.yaml).
 FRONTEND_SUBNET_IDS="${GBAW_FRONTEND_SUBNET_IDS:-}"
 if [ -z "$FRONTEND_SUBNET_IDS" ] && [ -f "$PROJECT_ROOT/ui/.env.local" ]; then
-  FRONTEND_SUBNET_IDS=$(grep '^GBAW_FRONTEND_SUBNET_IDS=' "$PROJECT_ROOT/ui/.env.local" | tail -1 | cut -d= -f2- | tr -d '[:space:]')
+  FRONTEND_SUBNET_IDS=$(grep '^GBAW_FRONTEND_SUBNET_IDS=' "$PROJECT_ROOT/ui/.env.local" | tail -1 | cut -d= -f2- | tr -d '[:space:]' || true)
 fi
 if [ -n "$FRONTEND_SUBNET_IDS" ]; then
   echo "   Using frontend subnets from GBAW_FRONTEND_SUBNET_IDS"

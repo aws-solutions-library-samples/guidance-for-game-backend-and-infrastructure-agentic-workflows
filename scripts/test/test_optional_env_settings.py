@@ -15,7 +15,7 @@ from pathlib import Path
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ("scripts/deploy.sh", "scripts/infrastructure/deploy-kb.sh")
-OPTIONAL_KEYS = ("GBAW_IAM_ROLE_PATH", "GBAW_IAM_PERMISSIONS_BOUNDARY_ARN")
+OPTIONAL_KEYS = ("GBAW_IAM_ROLE_PATH", "GBAW_IAM_PERMISSIONS_BOUNDARY_ARN", "GBAW_FRONTEND_SUBNET_IDS")
 
 
 class OptionalEnvSettingTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class OptionalEnvSettingTests(unittest.TestCase):
 
     def test_every_optional_read_tolerates_a_missing_key(self) -> None:
         reads = self.reads()
-        self.assertGreaterEqual(len(reads), 2)
+        self.assertGreaterEqual(len(reads), 3)
         for script, line in reads:
             with self.subTest(script=script, line=line):
                 self.assertRegex(line, r"\|\| true\)$")
