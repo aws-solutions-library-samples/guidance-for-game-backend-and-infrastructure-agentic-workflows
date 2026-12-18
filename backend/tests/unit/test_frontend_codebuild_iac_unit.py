@@ -41,7 +41,9 @@ def test_project_builds_amd64_images_with_a_docker_daemon(resources):
     buildspec = resources["FrontendBuildProject"]["Properties"]["Source"]["BuildSpec"]
     assert "--platform linux/amd64" in buildspec
     assert 'test -n "$IMAGE_TAG"' in buildspec
-    assert "public.ecr.aws/docker/library/node:24-alpine" in buildspec
+    # The Dockerfile pulls its base image from ECR Public (#797), so the build
+    # passes no base-image override.
+    assert "NODE_IMAGE" not in buildspec
 
 
 def test_project_uses_the_scoped_build_role_and_owned_log_group(resources):
