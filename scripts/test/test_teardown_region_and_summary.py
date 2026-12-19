@@ -580,6 +580,37 @@ class TeardownStackLookupTests(_TeardownTestCase):
             self.assertNotIn(f"delete-stack --stack-name {stack}", self.aws_log_text())
         self.assertIn("Stacks deleted: game-agent-solution-tracking", result.stdout)
 
+    def test_a_denied_frontend_network_lookup_is_left_in_place(self) -> None:
+        # The frontend network stack goes through the same lookup as every other
+        # stack, so a denied lookup is not taken to mean the stack is absent.
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS,
+            denied_stacks=("game-agent-frontend-network",),
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(SUCCESS, result.stdout)
+        self.assertIn(
+            "Stacks that could not be checked: game-agent-frontend-network", result.stdout
+        )
+        self.assertNotIn(
+            "delete-stack --stack-name game-agent-frontend-network", self.aws_log_text()
+        )
+        self.assertIn("delete-stack --stack-name game-agent-frontend ", self.aws_log_text())
+
+    def test_a_present_frontend_network_is_deleted_and_listed(self) -> None:
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS + ("game-agent-frontend-network",),
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(SUCCESS, result.stdout)
+        self.assertIn("delete-stack --stack-name game-agent-frontend-network", self.aws_log_text())
+        deleted = result.stdout.split("Stacks deleted:")[1].splitlines()[0]
+        self.assertIn("game-agent-frontend-network", deleted)
+
     def test_an_explicit_does_not_exist_is_still_reported_as_missing(self) -> None:
         result = self.run_teardown(region="us-west-2")
 

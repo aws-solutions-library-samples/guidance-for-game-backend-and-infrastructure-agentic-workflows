@@ -77,7 +77,7 @@ def test_build_role_is_scoped_to_the_frontend_repository_and_sources(resources):
     }
     assert statements["EcrPushFrontendImage"]["Resource"] == ["FrontendRepository.Arn"]
     assert statements["EcrAuthorization"]["Action"] == ["ecr:GetAuthorizationToken"]
-    assert statements["ReadBuildSource"]["Action"] == ["s3:GetObject", "s3:GetObjectVersion"]
+    assert statements["ReadBuildSource"]["Action"] == ["s3:GetObject"]
     for sid, statement in statements.items():
         assert all(not action.endswith("*") for action in statement["Action"]), sid
         if sid != "EcrAuthorization":

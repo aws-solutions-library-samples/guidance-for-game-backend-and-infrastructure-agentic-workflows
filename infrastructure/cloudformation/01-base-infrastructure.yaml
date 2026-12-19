@@ -928,7 +928,6 @@ Resources:
                 Effect: Allow
                 Action:
                   - s3:GetObject
-                  - s3:GetObjectVersion
                 Resource:
                   - !Sub '${FrontendBuildSourceBucket.Arn}/frontend/*'
               - Sid: ReadBuildSourceBucket

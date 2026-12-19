@@ -342,11 +342,15 @@ elif [ "$STACK_STATE" = "absent" ]; then
 fi
 
 # Step 2b: Delete the frontend VPC (created only in accounts without a default VPC)
-if aws cloudformation describe-stacks --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION &>/dev/null; then
+# A failed lookup is reported and left in place, as for every other stack. The
+# stack is optional, so its absence is not listed under "Stacks not found".
+lookup_stack "${PROJECT_NAME}-frontend-network"
+if [ "$STACK_STATE" = "present" ]; then
   echo "🗑️  Deleting frontend network..."
   aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION
   echo "✅ Frontend network deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-frontend-network")
 fi
 
 # Step 3: Clean up legacy EKS MCP infrastructure (if any)
