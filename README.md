@@ -225,6 +225,30 @@ EKS enrollment resolves the role ARN with `iam:GetRole`, so it handles a role pa
 
 </details>
 
+<details>
+<summary><strong>Frontend build and network options (click to expand)</strong></summary>
+
+The Bash deployment builds the frontend image with local Docker when it is available, and otherwise in the base stack's amd64 CodeBuild project. Set `GBAW_FRONTEND_BUILD` to choose the mode:
+
+| Value | Behavior |
+|-------|----------|
+| `auto` (default) | Docker when available, otherwise CodeBuild |
+| `docker` | Local Docker only; the deployment stops if Docker is unavailable |
+| `codebuild` | CodeBuild, even when Docker is available (needs `zip` and `unzip`) |
+| `skip` | Skips the frontend (Steps 6-8) |
+
+`Deploy-GameAgent` picks Docker or CodeBuild the same way; `-SkipFrontend` skips the frontend.
+
+The frontend runs in public subnets behind an internet-facing load balancer. Both deployments choose the subnets in this order:
+
+1. `GBAW_FRONTEND_SUBNET_IDS`, a comma-separated list of public subnet IDs in at least two Availability Zones, from the environment or `ui/.env.local`
+2. The default VPC in the Region
+3. A small VPC with two public subnets, created as the `<project>-frontend-network` stack when the Region has no default VPC. The teardown deletes it.
+
+Choose the subnets before the first deployment. ECS Express cannot change an existing frontend's subnet type in place ("Changing subnet types is not supported for ECS express gateway services"), so moving a deployed frontend to different subnets requires deleting the frontend stack first.
+
+</details>
+
 To enable Bedrock models:
 
 1. Open the [Amazon Bedrock console](https://console.aws.amazon.com/bedrock/)

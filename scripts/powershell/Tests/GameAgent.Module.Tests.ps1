@@ -37,6 +37,7 @@ Describe 'GameAgent Module' {
             'Assert-GameAgentTransactionSearchPreflight'
             'Get-GameAgentTraceDestination'
             'Get-GameAgentIamRoleParameters'
+            'Invoke-GameAgentFrontendCodeBuild'
             'Test-GameAgentPort'
             'Write-GameAgentStatus'
             'Invoke-GameAgentAppObservability'

@@ -691,36 +691,12 @@ Resources:
                   - !GetAtt CostReportSnapshotTable.Arn
 
   # IAM Role for ECS Tasks (Application Permissions)
-  # Security (#458): Least Privilege Design — the frontend is a Next.js proxy,
-  # and this role has ZERO identity policies. It exists only so ECS can vend task
-  # credentials to the container (the AWS SDK needs a credential provider to
-  # sign any call at all); it deliberately carries no inline or managed policy.
-  #
-  # Why zero, not "just STS": the one supported task-credential call in the
-  # deployed chat path is sts:GetCallerIdentity
-  # (ui/src/pages/api/copilot/chat.ts, getAccountId), used to build the
-  # AgentCore runtime ARN. sts:GetCallerIdentity is a special STS action that
-  # requires NO IAM allow — it returns the caller's identity even under an
-  # explicit deny — so granting it would add attack surface (a real policy
-  # statement to audit and drift-check) for a permission the call never needs.
-  # The justified STS caller therefore does not imply an STS grant; the correct
-  # least-privilege shape is an empty role.
-  #
-  # Access is administrator-provisioned: an operator runs the bootstrap script
-  # to create a confirmed user and place it in the `admin` group (chat-only
-  # users are added to the `users` group out of band). The sample ships no
-  # in-app account-management page or Cognito administrator API, so this role
-  # never needs IAM-authorized Cognito Admin/List operations; do not grant
-  # cognito-idp permissions here.
-  #
-  # AgentCore is invoked with the end user's Cognito JWT as a bearer token over
-  # HTTPS fetch (not the AWS SDK / SigV4), so no bedrock or bedrock-agentcore
-  # grant is required. Cognito JWT verification uses aws-jwt-verify (public JWKS
-  # over HTTPS, no IAM). Container stdout/stderr is shipped to CloudWatch by the
-  # awslogs driver via the ECSTaskExecutionRole
-  # (AmazonECSTaskExecutionRolePolicy), not this role. GameLift/EKS/Cost
-  # Explorer/CloudWatch-metrics are backend/AgentCore specialist concerns with
-  # no frontend caller and are intentionally NOT granted here.
+  # Security (#458): this role has ZERO identity policies. It exists only so ECS
+  # can vend task credentials. The proxy's one task-credential call,
+  # sts:GetCallerIdentity, needs no IAM allow. AgentCore is called with the
+  # user's Cognito JWT over HTTPS, not SigV4, and users are provisioned out of
+  # band, so no bedrock, bedrock-agentcore, or cognito-idp grant belongs here.
+  # See SECURITY.md and docs/ARCHITECTURE.md for the full rationale.
   ECSTaskRole:
     Type: AWS::IAM::Role
     Properties:
@@ -796,14 +772,9 @@ Resources:
         - Key: ManagedBy
           Value: cloudformation
 
-  # IAM Role for AgentCore CodeBuild image builds
-  # Pre-created so `agentcore configure --code-build-execution-role` never asks
-  # the starter toolkit to create its own role at the root IAM path without a
-  # permissions boundary, which path- and boundary-enforcing accounts reject.
-  # The toolkit uses CodeBuild only for container deployments; the default
-  # direct_code_deploy path does not assume this role. Permissions mirror the
-  # toolkit's own CodeBuild role, scoped to the repository, source bucket, and
-  # log groups the toolkit derives for the `gameagentruntime` agent.
+  # AgentCore CodeBuild role, pre-created so the starter toolkit never makes
+  # an unbounded root-path role. Used only for container deploys; scoped to
+  # the toolkit's repository, source bucket, and log groups.
   AgentCoreCodeBuildRole:
     Type: AWS::IAM::Role
     Properties:
@@ -862,6 +833,179 @@ Resources:
                 Condition:
                   StringEquals:
                     s3:ResourceAccount: !Ref AWS::AccountId
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # Frontend image build in amd64 CodeBuild, used when local Docker is absent.
+  FrontendBuildSourceBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub '${ProjectName}-frontend-build-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      # Source archives are only needed for the build that consumes them.
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireBuildSources
+            Status: Enabled
+            ExpirationInDays: 7
+      LoggingConfiguration:
+        DestinationBucketName: !Ref AccessLogsBucket
+        LogFilePrefix: frontend-build/
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Purpose
+          Value: frontend-build-source
+        - Key: ManagedBy
+          Value: cloudformation
+
+  FrontendBuildSourceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBuildSourceBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FrontendBuildSourceBucket.Arn
+              - !Sub '${FrontendBuildSourceBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  FrontendBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${ProjectName}-frontend-build'
+      RetentionInDays: 30
+
+  # Security: scoped to reading build sources, writing this project's build
+  # logs, and pushing to the frontend repository only.
+  FrontendBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-frontend-build-role'
+      Path: !If [HasCustomRolePath, !Ref RolePath, !Ref AWS::NoValue]
+      PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: FrontendBuildAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadBuildSource
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource:
+                  - !Sub '${FrontendBuildSourceBucket.Arn}/frontend/*'
+              - Sid: ReadBuildSourceBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                Resource:
+                  - !GetAtt FrontendBuildSourceBucket.Arn
+              - Sid: WriteBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub '${FrontendBuildLogGroup.Arn}'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${ProjectName}-frontend-build:log-stream:*'
+              - Sid: EcrAuthorization
+                Effect: Allow
+                Action:
+                  - ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: EcrPushFrontendImage
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:PutImage
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                Resource:
+                  - !GetAtt FrontendRepository.Arn
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: ManagedBy
+          Value: cloudformation
+
+  FrontendBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${ProjectName}-frontend-build'
+      Description: Builds and pushes the linux/amd64 frontend image when the deploy host has no Docker
+      ServiceRole: !GetAtt FrontendBuildRole.Arn
+      TimeoutInMinutes: 30
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux-x86_64-standard:5.0
+        # Required to run the Docker daemon inside the build container.
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: REPOSITORY_URI
+            Value: !GetAtt FrontendRepository.RepositoryUri
+      Source:
+        Type: S3
+        # deploy.sh overrides the location with a per-deploy archive.
+        Location: !Sub '${FrontendBuildSourceBucket}/frontend/source.zip'
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - test -n "$IMAGE_TAG"
+                - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPOSITORY_URI%%/*}"
+            build:
+              commands:
+                - docker build --platform linux/amd64 -t "$REPOSITORY_URI:latest" -t "$REPOSITORY_URI:$IMAGE_TAG" .
+                - docker push "$REPOSITORY_URI:latest"
+                - docker push "$REPOSITORY_URI:$IMAGE_TAG"
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref FrontendBuildLogGroup
       Tags:
         - Key: Project
           Value: !Ref ProjectName
@@ -996,6 +1140,18 @@ Outputs:
     Value: !GetAtt AgentCoreCodeBuildRole.Arn
     Export:
       Name: !Sub '${ProjectName}-AgentCoreCodeBuildRoleArn'
+
+  FrontendBuildProjectName:
+    Description: CodeBuild project that builds the frontend image when Docker is unavailable
+    Value: !Ref FrontendBuildProject
+    Export:
+      Name: !Sub '${ProjectName}-FrontendBuildProjectName'
+
+  FrontendBuildSourceBucketName:
+    Description: S3 bucket for frontend CodeBuild source archives
+    Value: !Ref FrontendBuildSourceBucket
+    Export:
+      Name: !Sub '${ProjectName}-FrontendBuildSourceBucketName'
 
   ECSTaskExecutionRoleArn:
     Description: ECS Task Execution Role ARN

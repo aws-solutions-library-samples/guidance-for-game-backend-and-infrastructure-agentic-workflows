@@ -341,6 +341,20 @@ elif [ "$STACK_STATE" = "absent" ]; then
   MISSING_STACKS+=("${PROJECT_NAME}-frontend")
 fi
 
+# Step 2b: Delete the frontend VPC (created only in accounts without a default VPC)
+# A failed lookup is reported and left in place, as for every other stack, and
+# an absent stack is listed as not found, as Remove-GameAgent does.
+lookup_stack "${PROJECT_NAME}-frontend-network"
+if [ "$STACK_STATE" = "present" ]; then
+  echo "🗑️  Deleting frontend network..."
+  aws cloudformation delete-stack --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION
+  aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION
+  echo "✅ Frontend network deleted"
+  DELETED_STACKS+=("${PROJECT_NAME}-frontend-network")
+elif [ "$STACK_STATE" = "absent" ]; then
+  MISSING_STACKS+=("${PROJECT_NAME}-frontend-network")
+fi
+
 # Step 3: Clean up legacy EKS MCP infrastructure (if any)
 echo ""
 echo "🗑️  Step 3: Cleaning up legacy EKS MCP infrastructure..."
@@ -501,6 +515,14 @@ if aws s3api head-bucket --bucket "$ACCESS_LOGS_BUCKET" 2>/dev/null; then
         echo "⚠️  Could not delete access logs bucket (may be already empty/deleted)"
 else
     echo "ℹ️  Access logs bucket not found"
+fi
+
+# Step 5a2: Empty the frontend CodeBuild source bucket so CloudFormation can delete it
+FRONTEND_BUILD_BUCKET="${PROJECT_NAME}-frontend-build-${AWS_ACCOUNT_ID}-${AWS_REGION}"
+if aws s3api head-bucket --bucket "$FRONTEND_BUILD_BUCKET" 2>/dev/null; then
+    echo "🗑️  Emptying frontend build source bucket: $FRONTEND_BUILD_BUCKET"
+    aws s3 rm "s3://${FRONTEND_BUILD_BUCKET}" --recursive --region $AWS_REGION >/dev/null 2>&1 || \
+        echo "⚠️  Could not empty the frontend build source bucket"
 fi
 
 # Step 5b: Delete CloudFormation stack

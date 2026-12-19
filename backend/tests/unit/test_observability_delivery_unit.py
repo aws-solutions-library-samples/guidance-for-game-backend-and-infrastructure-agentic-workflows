@@ -1936,6 +1936,7 @@ def _build_deploy_tree(tmp_path: "pathlib.Path") -> "pathlib.Path":
         "scripts/infrastructure/setup-app-observability.sh",
         "scripts/infrastructure/ensure-service-linked-role.sh",
         "scripts/infrastructure/ensure-dynamodb-kms-key.sh",
+        "scripts/infrastructure/build-frontend-codebuild.sh",
         "scripts/generate-sbom.sh",
     ):
         p = repo / rel
@@ -2083,10 +2084,9 @@ def test_deploy_e2e_default_completes_and_launches(tmp_path, shell, docker, runt
     # existing-runtime path skips the first launch and only Step 5b runs.
     expected_launches = 1 if runtime_exists else 2
     assert result.launches.count("agentcore launch") == expected_launches  # type: ignore[attr-defined]
-    if docker:
-        assert "Deployment Complete!" in result.stdout
-    else:
-        assert "Deployment Partially Complete (backend only)" in result.stdout
+    # Without local Docker the frontend image is built in CodeBuild, so both
+    # paths complete the full deployment.
+    assert "Deployment Complete!" in result.stdout
 
 
 @pytest.mark.parametrize("shell", _E2E_SHELLS)

@@ -248,6 +248,8 @@ function Remove-GameAgent {
     # ── Step 2: Frontend ──
     Write-GameAgentStatus 'Step 2: Deleting frontend...' -Type Info
     Remove-Stack "$ProjectName-frontend"
+    # Frontend VPC, created only in accounts without a default VPC
+    Remove-Stack "$ProjectName-frontend-network"
     Write-Host ''
 
     # ── Step 3.5: Guardrails ──
@@ -382,6 +384,15 @@ function Remove-GameAgent {
         Write-GameAgentStatus "Deleting access logs bucket: $accessLogsBucket" -Type Info
         try { Invoke-Aws s3 rb "s3://$accessLogsBucket" --force --region $Region | Out-Null }
         catch { Write-GameAgentStatus 'Could not delete access logs bucket' -Type Warning }
+    }
+
+    # Empty the frontend CodeBuild source bucket so CloudFormation can delete it
+    $frontendBuildBucket = "$ProjectName-frontend-build-$accountId-$Region"
+    & aws s3api head-bucket --bucket $frontendBuildBucket @profileArgs 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-GameAgentStatus "Emptying frontend build source bucket: $frontendBuildBucket" -Type Info
+        try { Invoke-Aws s3 rm "s3://$frontendBuildBucket" --recursive --region $Region | Out-Null }
+        catch { Write-GameAgentStatus 'Could not empty the frontend build source bucket' -Type Warning }
     }
 
     Remove-Stack "$ProjectName-infrastructure"

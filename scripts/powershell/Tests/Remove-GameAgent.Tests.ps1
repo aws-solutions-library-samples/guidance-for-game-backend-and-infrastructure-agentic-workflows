@@ -188,15 +188,28 @@ Describe 'Remove-GameAgent outcomes' {
     }
 
     It 'Leaves a stack whose lookup is denied in place and ends incomplete' {
-        Add-AwsRule -Match '^cloudformation describe-stacks --stack-name game-agent-frontend' -ExitCode 254 `
+        Add-AwsRule -Match '^cloudformation describe-stacks --stack-name game-agent-frontend( |$)' -ExitCode 254 `
             -Output ($script:Denied -f 'DescribeStacks')
         Invoke-Teardown
 
         $script:Thrown | Should -Match 'Teardown incomplete'
-        $script:AwsCalls | Where-Object { $_ -match 'delete-stack --stack-name game-agent-frontend' } | Should -BeNullOrEmpty
+        $script:AwsCalls | Where-Object { $_ -match 'delete-stack --stack-name game-agent-frontend( |$)' } | Should -BeNullOrEmpty
         $script:AwsCalls | Should -Contain 'cloudformation delete-stack --stack-name game-agent-infrastructure --region eu-west-1'
         $script:Messages | Should -Contain 'Could not determine whether game-agent-frontend exists - it was left in place'
         $script:Messages | Should -Contain '   Stacks that could not be checked: game-agent-frontend'
+        $script:Messages | Should -Not -Contain 'Teardown completed successfully!'
+    }
+
+    It 'Leaves the frontend network in place when its lookup is denied and ends incomplete' {
+        Add-AwsRule -Match '^cloudformation describe-stacks --stack-name game-agent-frontend-network( |$)' -ExitCode 254 `
+            -Output ($script:Denied -f 'DescribeStacks')
+        Invoke-Teardown
+
+        $script:Thrown | Should -Match 'Teardown incomplete'
+        $script:AwsCalls | Where-Object { $_ -match 'delete-stack --stack-name game-agent-frontend-network' } | Should -BeNullOrEmpty
+        $script:AwsCalls | Should -Contain 'cloudformation delete-stack --stack-name game-agent-frontend --region eu-west-1'
+        $script:Messages | Should -Contain 'Could not determine whether game-agent-frontend-network exists - it was left in place'
+        $script:Messages | Should -Contain '   Stacks that could not be checked: game-agent-frontend-network'
         $script:Messages | Should -Not -Contain 'Teardown completed successfully!'
     }
 
