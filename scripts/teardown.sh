@@ -342,8 +342,8 @@ elif [ "$STACK_STATE" = "absent" ]; then
 fi
 
 # Step 2b: Delete the frontend VPC (created only in accounts without a default VPC)
-# A failed lookup is reported and left in place, as for every other stack. The
-# stack is optional, so its absence is not listed under "Stacks not found".
+# A failed lookup is reported and left in place, as for every other stack, and
+# an absent stack is listed as not found, as Remove-GameAgent does.
 lookup_stack "${PROJECT_NAME}-frontend-network"
 if [ "$STACK_STATE" = "present" ]; then
   echo "🗑️  Deleting frontend network..."
@@ -351,6 +351,8 @@ if [ "$STACK_STATE" = "present" ]; then
   aws cloudformation wait stack-delete-complete --stack-name ${PROJECT_NAME}-frontend-network --region $AWS_REGION
   echo "✅ Frontend network deleted"
   DELETED_STACKS+=("${PROJECT_NAME}-frontend-network")
+elif [ "$STACK_STATE" = "absent" ]; then
+  MISSING_STACKS+=("${PROJECT_NAME}-frontend-network")
 fi
 
 # Step 3: Clean up legacy EKS MCP infrastructure (if any)

@@ -611,6 +611,13 @@ class TeardownStackLookupTests(_TeardownTestCase):
         deleted = result.stdout.split("Stacks deleted:")[1].splitlines()[0]
         self.assertIn("game-agent-frontend-network", deleted)
 
+    def test_an_absent_frontend_network_is_listed_as_not_found(self) -> None:
+        result = self.run_teardown(region="us-west-2", existing_stacks=ALL_STACKS)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(SUCCESS, result.stdout)
+        self.assertIn("Stacks not found: game-agent-frontend-network", result.stdout)
+
     def test_an_explicit_does_not_exist_is_still_reported_as_missing(self) -> None:
         result = self.run_teardown(region="us-west-2")
 
@@ -674,7 +681,10 @@ class TeardownSummaryTests(_TeardownTestCase):
     """The summary reports what was found, and a partial teardown is not success."""
 
     def test_reports_success_and_lists_the_stacks_it_deleted(self) -> None:
-        result = self.run_teardown(region="us-west-2", existing_stacks=ALL_STACKS)
+        result = self.run_teardown(
+            region="us-west-2",
+            existing_stacks=ALL_STACKS + ("game-agent-frontend-network",),
+        )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(SUCCESS, result.stdout)
