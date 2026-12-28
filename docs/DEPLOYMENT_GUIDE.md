@@ -138,14 +138,23 @@ data cannot override them. See
 # AWS_PROFILE=<your-profile> ./deploy-all.sh
 ```
 
-This automated script:
-1. Creates base infrastructure (Cognito, IAM, ECR)
-2. Deploys Bedrock Guardrails for AI safety
-3. Launches AgentCore Runtime with AI agents
-4. Deploys observability stack
-5. Creates and seeds Knowledge Bases
-6. Builds and pushes frontend container
-7. Deploys frontend on ECS Express (Fargate + ALB)
+This automated script (`scripts/deploy.sh`; step numbers match its output):
+1. Downloads the Knowledge Base source documents (Step 0)
+2. Deploys the Solution ID tracking stack (Step 0.5)
+3. Creates base infrastructure: Cognito, IAM, ECR (Step 1)
+4. Deploys Bedrock Guardrails for AI safety (Step 1.5)
+5. Publishes the managed prompts to Bedrock Prompt Management (Step 1.6)
+6. Launches the AgentCore Runtime with the AI agents (Step 2)
+7. Deploys the observability stack (Step 3)
+8. Creates and seeds the Knowledge Bases and wires them to the runtime (Steps 4, 5 and 5b)
+
+With Docker available, it also:
+
+9. Builds and pushes the frontend container (Step 6)
+10. Deploys the frontend on ECS Express: Fargate and an ALB (Step 7)
+11. Deploys the security stack, with WAF on the ALB and CloudTrail (Step 8)
+12. Enables Amazon Inspector ECR scanning (Step 8b)
+13. Reconciles the WAF association on the ALB (Step 8c)
 
 **Expected duration**: 15-25 minutes
 
@@ -883,27 +892,134 @@ PowerShell Step 3 — Delete (explicit, opt-in). Nothing is deleted until you ru
 
 ## Teardown
 
-**v0.1.0 Bash teardown uses the active AWS profile's configured Region.**
-It can report success after a partial teardown if that Region differs from
-the deployed Region. Select the profile used for the deployment and export
-the actual deployment Region so the teardown helpers also receive it. Verify
-the account with `aws sts get-caller-identity` before confirming deletion.
+**Warning**: This action is irreversible. All data in Knowledge Bases will be deleted.
+
+This section describes the teardown on `main`. The `v0.1.0` tag behaves
+differently; see the known issues in the [v0.1.0 release notes](releases/v0.1.0.md).
+
+Run the teardown with the account, profile and Region the deployment used, and
+check the account with `aws sts get-caller-identity` before you confirm:
 
 ```bash
 export AWS_PROFILE=default   # replace with the deployment profile
 export AWS_REGION=us-west-2  # replace with the deployed Region
-if aws sts get-caller-identity && [ "$(aws configure get region --profile "$AWS_PROFILE")" = "$AWS_REGION" ]; then
-    ./teardown-all.sh
-else
-    echo "Check the deployment profile, credentials, and configured Region before teardown."
-fi
+aws sts get-caller-identity
+./teardown-all.sh            # add --yes to skip the confirmation prompt
 ```
 
-After teardown, verify the deployment's stacks and AgentCore resources in that
-account and Region. The v0.1.0 behavior is tracked in [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854).
-The proposal for shared Region precedence is [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
+On Windows, run `Remove-GameAgent -Region us-west-2 -Profile default` with the
+deployment's Region and profile; `-Force` skips the confirmation. Both paths run
+the same steps and report the same summary.
 
-**Warning**: This action is irreversible. All data in Knowledge Bases will be deleted.
+### Region and Profile
+
+- **Bash** (`./teardown-all.sh` runs `scripts/teardown.sh`) uses `AWS_REGION`,
+  defaulting to `us-west-2`, the same rule `scripts/deploy.sh` uses. It does not
+  read `AWS_DEFAULT_REGION` or the profile's configured Region. An exported
+  `AWS_PROFILE` is used as is; otherwise the script reads `AWS_PROFILE` from
+  `ui/.env.local`.
+- **PowerShell** uses `-Region`, defaulting to `us-west-2`, and `-Profile`,
+  falling back to `AWS_PROFILE` in `ui/.env.local` and then to the AWS CLI's own
+  profile resolution.
+
+Before deleting anything, both read the runtime ARN in
+`backend/.bedrock_agentcore.yaml`, if that file exists. The teardown stops with
+nothing deleted when `yq` is not installed, when the file cannot be read, or when
+the ARN's Region differs from the teardown Region. The mismatch message names both
+Regions and the command to re-run against the deployed one. Bash exits 1;
+PowerShell throws a terminating error. A shared Region precedence for deploy and
+teardown is proposed in [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
+
+### What Is Deleted, in Order
+
+| Step | Resource |
+| --- | --- |
+| 0 | `game-agent-security` stack. CloudTrail logging is stopped and the versioned CloudTrail logs bucket is emptied first. |
+| 1 | `game-agent-observability` stack |
+| 1.5 | `game-agent-kb-gamelift`, `game-agent-kb-eks` and `game-agent-kb-cost` stacks, each after its document bucket is emptied |
+| 1.6 | Bedrock managed prompts whose names start with `game-agent-` |
+| 2 | `game-agent-frontend` stack |
+| 3.5 | `game-agent-guardrails` stack |
+| 4 | The AgentCore Memory, then the runtime and its ECR repository (`agentcore destroy --force --delete-ecr-repo`), both read from `backend/.bedrock_agentcore.yaml`. The teardown waits up to 5 minutes for the runtime to be gone. |
+| 4 (orphan sweep) | Any other AgentCore runtime whose name starts with `gameagent` and any Memory whose ID starts with `gameagent`. Resources already `DELETING` are skipped. The sweep runs even when there is no state file. |
+| 5 | The access logs bucket `game-agent-access-logs-<account-id>-<region>` (retained by CloudFormation), then the `game-agent-infrastructure` stack |
+| 5c | `game-agent-solution-tracking` stack |
+| 6 | Local files: the downloaded `docs/kb-sources/*/*.md` documents and `docs/.kb-cache` |
+
+The teardown keeps the account-wide observability resources (see
+[Account-wide Observability](#account-wide-observability-scoped-and-opt-in)) and
+leaves Amazon Inspector ECR scanning, enabled by deploy Step 8b, turned on. The
+resources the deployment creates outside its stacks and that the teardown does
+not yet remove are tracked in
+[#909](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/909).
+
+### How Results Are Counted
+
+A resource counts as gone only on an explicit not-found answer or a confirmed
+deletion:
+
+- **Stacks.** A stack is "not found" only on CloudFormation's `ValidationError`
+  ... `does not exist` answer. Any other lookup failure, such as `AccessDenied`,
+  throttling or a network error, leaves the stack in place and lists it under
+  "Stacks that could not be checked".
+- **AgentCore Memory and orphans.** A deletion is confirmed when it succeeds or
+  answers `ResourceNotFound`. Any other failure lists the resource under
+  "AgentCore resources that could not be deleted", with the CLI's first error
+  line.
+- **AgentCore runtime.** Only a `ResourceNotFound` answer from
+  `get-agent-runtime` confirms the deletion. A runtime that still answers after 5
+  minutes, or a failed `agentcore destroy` whose lookup also fails, is reported as
+  "the deletion could not be confirmed".
+- **Orphan listings.** A failed runtime or Memory listing is reported as "could
+  not be listed, so they were not checked", with its first error line.
+- **Knowledge Bases.** A KB stack whose deletion or re-check cannot be confirmed
+  is listed under "Stacks that could not be checked". In Bash the KB helper
+  (`scripts/infrastructure/teardown-kb.sh`) then also exits non-zero, and the
+  summary names its status. The rest of the teardown still runs.
+
+A failed `delete-stack` call or stack-deletion wait for any other stack stops
+the teardown at that step with a non-zero status, before the summary.
+
+### Summary and Exit Status
+
+| Summary | Bash exit | PowerShell |
+| --- | --- | --- |
+| "teardown completed successfully" with "Stacks deleted" (and "Stacks not found" when some were already gone) | 0 | returns |
+| "teardown is incomplete", listing the deleted stacks, each unconfirmed item above and the stacks not found | 1 | throws `Teardown incomplete` |
+| "teardown is incomplete" because no stack was found but a state file was present: its AgentCore resources were torn down, and the stacks may be in another Region | 1 | throws `Teardown incomplete` |
+| "Nothing to tear down": no stack and no state file | 0 | returns |
+| Cancelled at the confirmation prompt | 0 | returns |
+
+Stacks that are not found do not make a run incomplete, so re-running the
+teardown after fixing the cause is safe.
+
+### Local State Files
+
+- `backend/.bedrock_agentcore.yaml` is removed once the Memory and runtime
+  deletions are confirmed. It is kept when either is unconfirmed, so a re-run can
+  find them; the incomplete summary says so.
+- In `backend/.env.local`, the Knowledge Base IDs are removed only for the KB
+  stacks confirmed deleted or not found, in both the `GBAW_` and the older
+  unprefixed forms. The older `KNOWLEDGE_BASE_ID` is removed only when all three
+  are confirmed.
+- The managed-prompt ARNs can remain in `backend/.env.local`: the Bash edit uses
+  BSD `sed` syntax, which fails silently with GNU `sed`, and PowerShell removes
+  only unprefixed names. Delete the `GBAW_*_PROMPT_ARN` lines by hand.
+
+### Verify After Teardown
+
+Check the account and Region directly. Each command should print nothing, or
+only resources in `DELETING`:
+
+```bash
+aws cloudformation list-stacks --region "$AWS_REGION" \
+  --query 'StackSummaries[?starts_with(StackName, `game-agent`) && StackStatus != `DELETE_COMPLETE`].[StackName,StackStatus]' \
+  --output text
+aws bedrock-agentcore-control list-agent-runtimes --region "$AWS_REGION" \
+  --query 'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`)].[agentRuntimeId,status]' --output text
+aws bedrock-agentcore-control list-memories --region "$AWS_REGION" \
+  --query 'memories[?starts_with(id, `gameagent`)].[id,status]' --output text
+```
 
 ## Troubleshooting
 
@@ -928,6 +1044,29 @@ aws cloudformation describe-stack-events --stack-name game-agent-infrastructure
 **"Frontend not loading"**
 - Wait 5-10 minutes for ECS Express to fully deploy
 - Check ECS frontend logs in CloudWatch
+
+**EKS or Cost answers say the MCP servers or tools are unavailable on a hosted runtime**
+
+The EKS and Cost MCP servers run as Python subprocesses of the runtime. On the
+hosted runtime, `sys.executable` cannot start a child process on its own, so the
+backend probes for a launch path that can (fixed in
+[#844](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/pull/844)
+and [#849](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/pull/849)). Local tests
+do not exercise this path.
+- Send a live probe through the deployed app, such as "List my EKS clusters" or
+  "What did I spend on AWS last month?", and check that the answer comes from the
+  specialist's tools rather than a fallback.
+- Search the runtime log for the interpreter probe and MCP client errors:
+  ```bash
+  aws logs tail /aws/bedrock-agentcore/runtimes/gameagentruntime-<ID>-DEFAULT \
+    --since 30m --region "$AWS_REGION" \
+    --filter-pattern '"MCP subprocess interpreter" || "MCP client"'
+  ```
+  `no candidate started this Python` lists each launch path that failed and why.
+- The Billing (Cost) MCP server's stderr goes to the same log, so an error such
+  as `error while loading shared libraries` shows there. The EKS servers' stderr
+  is discarded so provider error text cannot reach the logs; for those, rely on
+  the probe warning and the `Failed to create ... MCP client` line.
 
 ### Getting Help
 
