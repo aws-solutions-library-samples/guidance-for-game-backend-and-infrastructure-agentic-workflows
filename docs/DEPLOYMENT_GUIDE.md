@@ -931,7 +931,10 @@ aws cloudformation describe-stack-events --stack-name game-agent-infrastructure
 
 ### Getting Help
 
-- Check logs: `./scripts/infrastructure/check-deployment.sh`
+- Check whether a deployment is detected: `./scripts/infrastructure/check-deployment.sh`
+  (`check`, `urls` or `status`). It and `./validate-deployment.sh` use the same
+  Region as `deploy.sh`: an exported `AWS_REGION`, otherwise `us-west-2`. Export the
+  `AWS_REGION` you deployed with before running them.
 - View CloudWatch dashboards in the AWS Console
 - Review [Architecture Documentation](ARCHITECTURE.md)
 

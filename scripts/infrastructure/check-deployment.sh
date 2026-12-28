@@ -14,6 +14,11 @@ NC='\033[0m'
 
 AGENTCORE_CONFIG="${GBAW_AGENTCORE_CONFIG_FILE:-backend/.bedrock_agentcore.yaml}"
 
+# Same Region selection as scripts/deploy.sh and scripts/teardown.sh: an exported
+# AWS_REGION, otherwise us-west-2 (#890). AWS_DEFAULT_REGION and the profile's
+# Region are not read, because deploy.sh does not read them either.
+AWS_REGION="${AWS_REGION:-us-west-2}"
+
 # Resolve AWS profile from environment or ui/.env.local (same as backend settings.py)
 if [ -z "$AWS_PROFILE" ]; then
     ENV_LOCAL="ui/.env.local"
@@ -42,7 +47,7 @@ check_deployment() {
     # Verify runtime exists in AWS
     if ! aws bedrock-agentcore-control get-agent-runtime \
         --agent-runtime-id "$RUNTIME_ID" \
-        --region us-west-2 "${AWS_PROFILE_FLAG[@]}" >/dev/null 2>&1; then
+        --region "$AWS_REGION" "${AWS_PROFILE_FLAG[@]}" >/dev/null 2>&1; then
         return 1
     fi
 
@@ -63,7 +68,7 @@ get_deployment_urls() {
     # Get frontend URL from CloudFormation
     FRONTEND_URL=$(aws cloudformation describe-stacks \
         --stack-name game-agent-frontend \
-        --region us-west-2 "${AWS_PROFILE_FLAG[@]}" \
+        --region "$AWS_REGION" "${AWS_PROFILE_FLAG[@]}" \
         --query 'Stacks[0].Outputs[?OutputKey==`ServiceUrl`].OutputValue' \
         --output text 2>/dev/null || echo "")
 
