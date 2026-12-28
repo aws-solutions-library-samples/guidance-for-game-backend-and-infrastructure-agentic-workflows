@@ -43,6 +43,74 @@ credentials.
   holds the tag is detected only at publish time. Run a dry run, inspect the
   artifacts, then dispatch again with `dry_run: false`.
 
+## Release sequence
+
+Follow these steps in order on the release's tracking issue. They include what
+publishing `v0.1.0` taught us.
+
+1. **Plan the approver.** Publishing needs a second maintainer. The `release`
+   environment prevents self-review, so the maintainer who dispatches the
+   workflow cannot approve its publish job. Name the approving maintainer on the
+   tracking issue before the freeze starts.
+2. **Freeze `main`.** The freeze criterion is that **no other pull request
+   merges into `main` during the freeze**. It is not that every open pull
+   request is merged or closed. List the pull requests that stay open on the
+   tracking issue. The workflow requires the dispatched commit to equal `main`
+   HEAD, and checks that again just before it writes the tag, so any merge
+   during the freeze invalidates the evidence.
+3. **Check open P0 and P1 issues.** The `p0_p1_closed_or_waived` gate covers
+   every open P0 and P1 issue **except the release's own tracking issues** (the
+   release tracking issue and the issue that holds the evidence comment), which
+   can close only when the release is published. Close or waive every other one;
+   a waiver names its public issue in `waivers`.
+4. **Merge the release-notes pull request.** Its merge commit is the release
+   commit: the workflow requires `docs/releases/<tag>.md` at the dispatched
+   commit, and that commit must equal `main` HEAD. The notes therefore **cannot
+   name the release commit**. Refer to it through the tag,
+   `release-manifest.json` and the evidence comment instead.
+5. **Wait for the push run on the release commit.** The merge starts a `push`
+   run of the required checks on the release commit. The workflow reads the
+   **latest** non-skipped run of each required check on that commit (see
+   "Required checks"), so a push run that is still in progress fails validation
+   even when the merge-queue run on the same commit already passed. Wait until
+   the push run completes successfully before the preflight or any dispatch.
+6. **Take an account inventory, then deploy and validate.** Before deploying,
+   record an inventory of the validation account in the deployment Region: at
+   least the `game-agent-*` CloudFormation stacks, AgentCore runtimes and
+   memories, Bedrock Knowledge Bases, S3 buckets, ECR repositories and
+   CloudWatch log groups. Then deploy the exact release commit to an isolated
+   non-production account with `scripts/deploy.sh` and run every gate in
+   "Evidence comment format".
+7. **Tear down and verify the account (required).** Before the evidence comment
+   is posted, tear the validation deployment down **in its deployment Region**
+   with the documented teardown path (`./teardown-all.sh` with `AWS_REGION` set
+   to the deployment Region, or `Remove-GameAgent -Region <region>`; see the
+   Teardown section of [`docs/DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md)). Then
+   take the inventory again and compare it with the one from step 6. **The
+   inventory comparison is the pass condition, not the teardown script's exit
+   status or summary.** Every resource the deployment added must be gone,
+   except resources teardown is documented to preserve (account-wide
+   observability settings) and known leftovers that have an open public issue.
+   Delete known leftovers by hand and name their issues in the evidence
+   comment. `v0.1.0` skipped this step before publishing; the teardown run after
+   publication found
+   [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854),
+   a partial teardown that reported success outside the profile's default
+   Region.
+8. **Post the evidence comment.** Post it after the release-notes merge, because
+   its `commit` must name the release commit. State the validated Region and the
+   teardown and account-verification result in the comment's prose outside the
+   ` ```json ` block. Teardown is a required checklist item rather than a
+   schema gate: `gbaw.release-evidence.v1` rejects unknown keys, so a schema
+   gate would need a new schema version.
+9. **Dry run, then publish.** Dispatch with `dry_run: true`, inspect the
+   artifacts, then dispatch with `dry_run: false`. The maintainer from step 1
+   approves the publish job.
+10. **Verify the published release.** `gh release verify <tag>` checks the
+    release's attestation, and `gh release verify-asset <tag> <file>` checks a
+    downloaded asset against it. GitHub creates that attestation only for an
+    immutable release (see "Build provenance and attestation").
+
 ## Dispatch inputs
 
 | Input | Meaning |
@@ -91,7 +159,9 @@ rejected. The comment is run through the repository public-content scanner, the
 match the comment's issue, and the comment author must have **write permission
 or higher** on this repository (not merely be an org member or read-only
 collaborator). These gates correspond to the release gate in the parent release
-issue.
+issue. Teardown and account verification (step 7 of "Release sequence") is also
+required before the comment is posted; it is recorded in the comment's prose,
+not in the schema.
 
 ## Required checks
 
