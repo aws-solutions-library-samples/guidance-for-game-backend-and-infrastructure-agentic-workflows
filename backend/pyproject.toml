@@ -96,6 +96,12 @@ dev = [
     "mypy>=2.4.0",
 ]
 
+[tool.uv]
+# awscli (via awslabs.aws-api-mcp-server) pins docutils<=0.19, which carries
+# GHSA-c3cf-rq9c-2hg9. docutils is used by awscli only to render `aws help`;
+# the MCP server never calls it. Remove once awscli lifts the pin.
+override-dependencies = ["docutils>=0.23.1"]
+
 [tool.black]
 line-length = 120
 target-version = ['py313']
