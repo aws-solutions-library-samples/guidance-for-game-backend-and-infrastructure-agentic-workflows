@@ -624,7 +624,7 @@ The two scope topics (General Programming Help, Entertainment and Casual Chat) b
 - **No user-visible fallback for scope detections on output.** The answer is returned unchanged. Personal Advice, content-filter, PII, and regex blocks still replace the entire response with the blocked-output message.
 - **Detections are not recorded.** A scope-topic match on output appears only in the per-request Guardrail trace. The application does not log or store it.
 - **Anonymize-type values in user input are not masked.** Email, phone, IP address, account ID, and internal hostnames in a user's message reach the model unchanged; anonymization applies to model output. Blocked types (keys, passwords, card numbers, SSNs, the Kubernetes-secret regex) are blocked on input too.
-- **Masked values in generated templates.** `IP_ADDRESS` anonymization rewrites addresses and CIDR ranges in generated templates (for example `0.0.0.0/0` becomes `{IP_ADDRESS}`). Those templates do not deploy as written.
+- **Masked values in generated templates.** `IP_ADDRESS` anonymization rewrites addresses and CIDR ranges in generated templates (for example `0.0.0.0/0` or the private range `10.0.0.0/16` becomes `{IP_ADDRESS}`). Those templates do not deploy as written.
 
 Every other protection is unchanged. `backend/tests/unit/test_guardrail_template_unit.py` pins the whole policy, including topic definitions, examples, and the blocked messages. `backend/tests/fixtures/guardrail_eval_corpus.json` is the evaluation corpus; `backend/tests/integration/test_guardrail_corpus_cloud.py` runs it against a deployed Guardrail with `ApplyGuardrail`.
 

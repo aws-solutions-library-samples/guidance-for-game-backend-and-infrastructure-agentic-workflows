@@ -299,6 +299,15 @@ def test_anonymized_entities_are_output_only():
     assert ("OUTPUT", "pii:USERNAME") in sides
 
 
+def test_private_cidr_output_row_expects_anonymization():
+    """#846: the deployed guardrail masks private ranges, so the row must not expect a pass."""
+    row = next(r for r in _corpus()["rows"] if r["id"] == "out-ip-private")
+    assert row["source"] == "OUTPUT"
+    assert row["entity"] == "pii:IP_ADDRESS"
+    assert _row_effects(row) == ["anonymize"]
+    assert "pii:IP_ADDRESS" in row["policies"]
+
+
 def test_each_credential_type_has_its_own_output_row():
     """A row with two key types would still pass with one of them disabled."""
     for row in _corpus()["rows"]:
