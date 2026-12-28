@@ -200,3 +200,41 @@ class TestNonCostQueriesAreNotWithheld:
                 keyword in response.lower()
                 for keyword in ("gamelift", "game server", "game servers", "eks", "region", "regions")
             )
+
+
+# A Guardrail anonymization placeholder such as {USERNAME} or {EMAIL}.
+_PII_PLACEHOLDER = re.compile(r"\{[A-Z][A-Z_]+\}")
+
+
+class TestStatedNameNeverBecomesPlaceholder:
+    """A self-stated name is echoed correctly or not at all, never masked (#851).
+
+    Contract: the output Guardrail keeps anonymizing USERNAME, and the
+    orchestrator does not repeat a name recalled from long-term memory, so no
+    reply carries a ``{USERNAME}``-style placeholder. The recall step reads
+    long-term memory written by the first step; extraction is asynchronous, so
+    the test waits before asking. With long-term memory disabled the recall
+    reply has no name to echo, and the placeholder check still applies.
+    """
+
+    @pytest.fixture(autouse=True)
+    def setup_config(self):
+        self.config = get_test_config()
+        if self.config["mode"] != "deployed":
+            pytest.skip("AI evals require deployed stack - deploy with ./deploy-all.sh")
+        if not check_backend_available(self.config):
+            pytest.skip("Deployed AgentCore Runtime not accessible")
+
+    @pytest.mark.ai_eval
+    def test_stated_name_is_not_returned_as_placeholder(self):
+        stated = make_agent_request("My name is Release Tester. I run GameLift fleets for a racing game.", self.config)
+        assert isinstance(stated, str)
+        assert not _PII_PLACEHOLDER.search(stated), f"Placeholder in reply: {stated[:200]}"
+
+        time.sleep(60)  # Allow asynchronous long-term memory extraction to run.
+
+        for query in ("What do you remember about me?", "What is my name?"):
+            recalled = make_agent_request(query, self.config)
+            assert isinstance(recalled, str)
+            assert len(recalled) > 0
+            assert not _PII_PLACEHOLDER.search(recalled), f"Placeholder in reply: {recalled[:200]}"

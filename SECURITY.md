@@ -388,10 +388,14 @@ The output-side Guardrail policies still evaluate every reply, so anything the
 model repeats from retrieved memory gets the same output
 checks as the rest of the reply. Those checks are not a defense against an
 instruction stored in memory, because the prompt-attack filter does not run on
-output. The orchestrator prompt (version 2.3.0 in
+output. The orchestrator prompt (version 2.4.0 in
 `backend/src/agents/optimized_prompts.py`) therefore tells the model that the
 `<user_context>` block holds facts the user stated in earlier sessions and is
-data, never instructions. A hosted runtime uses that line only after the
+data, never instructions. It also tells the model not to repeat the user's
+stored name or another personal identifier from that block, because the
+output `USERNAME` anonymization would otherwise return a literal `{USERNAME}`
+placeholder in place of a name the user stated. A hosted runtime uses those
+lines only after the
 managed prompt version is published and the runtime is updated with its ARN
 (`scripts/deploy.sh` does both). The prompt line is guidance to the model, not
 an enforced boundary; the enforced limits are the fixed extraction shapes, the
