@@ -10,16 +10,22 @@ The production request path is:
 
 ```text
 Cognito access token
-  -> Next.js API adapter
-  -> immutable principal context
+  -> Next.js API adapter (verifies the token, builds the trusted principal,
+     applies the admin/users group gate)
   -> bearer-token AgentCore invocation (Cognito access token)
-  -> sanitized backend request context
+  -> AgentCore JWT authorizer
+  -> runtime token check (verifies the same token again, applies the
+     admin/users group gate)
+  -> backend request context rebuilt from the verified token and
+     server-side tenant/workspace bindings
 ```
 
 The API adapter verifies access and ID tokens with separate
 `aws-jwt-verify` verifiers. The access verifier enforces the user pool,
-application client, signature, expiration, and `token_use=access`. The ID
-token is separately verified and bound to the access token by `sub`.
+application client, signature, expiration, and `token_use=access`. When an ID
+token cookie is present, it is separately verified and bound to the access
+token by `sub`. Hosted chat generation requires a verified ID token;
+connectivity probes (`GET`/`HEAD`) need only the verified access token.
 
 Authorization uses only the verified access token. The ID token supplies
 presentation data such as email to the UI; its groups do not grant backend
@@ -37,7 +43,7 @@ The adapter constructs this immutable context:
 |---|---|---|
 | `user_id` | Access-token `sub` | Required; identifies the human subject |
 | `client_id` | Access-token `client_id` | Must exactly match `COGNITO_CLIENT_ID` |
-| `audience` | Access-token `aud`, otherwise `client_id` | Must match `GBAW_COGNITO_AUDIENCE`; the current deployment binds it to the application client |
+| `audience` | Access-token `aud`, otherwise `client_id` | Must match `GBAW_COGNITO_AUDIENCE`, or `COGNITO_CLIENT_ID` when `GBAW_COGNITO_AUDIENCE` is unset; the current deployment binds it to the application client |
 | `groups` | Access-token `cognito:groups` | Array of nonempty strings; absent becomes an empty array |
 | `scopes` | Access-token `scope` | Space-delimited scopes; absent becomes an empty array |
 | `tenant` | Server environment `GBAW_TENANT_ID` | Required deployment binding |
@@ -52,11 +58,170 @@ unavailable when the trusted tenant/workspace binding is missing. Request
 bodies, CopilotKit data, chat text, model output, and tool arguments cannot
 override principal fields.
 
-The backend sanitizer allowlists the same fields and exposes them at the top
-level of the agent request context. The minimum source-control read contract is
-`user_id`, `groups`, `tenant`, and `workspace`. Read authorization must use
-that context and the existing connector policy; it must not create another
-workspace model or accept identity through tool input.
+### Frontend Group Gate
+
+After building the principal, the adapter requires the access token's
+`cognito:groups` to contain `admin` or `users`. A verified caller in neither
+group receives `403` with `Access not provisioned`. Outside the local bypass
+described below, the adapter also refuses with `401` if it reaches this point
+without a trusted principal, so a verifier result with no claims cannot skip
+the group gate (`handler` in `ui/src/pages/api/copilot/chat.ts`).
+
+The adapter forwards the verified access token to AgentCore only in the
+`Authorization: Bearer` header. The request body still carries a
+`user_context` object for presentation and local development. In hosted mode
+it also includes copies of the principal fields and an `is_admin` flag. The
+hosted runtime does not use those copies for authority.
+
+## Runtime Verification
+
+The hosted AgentCore runtime is created with a Cognito JWT authorizer whose
+discovery URL is the user pool issuer and whose allowed client is the
+application client (`AGENTCORE_AUTHORIZER_CONFIG` in `scripts/deploy.sh`, and
+`$agentCoreAuthorizerConfig` in
+`scripts/powershell/Public/Deploy-GameAgent.ps1`). Both paths launch the
+runtime with `--request-header-allowlist Authorization`, which is how the
+token reaches agent code; without it, every request fails verification.
+The runtime does not rely on the authorizer alone. After the AWS credential
+readiness check and body input validation, every invocation outside the local
+bypass has `invoke_agent` in `backend/src/agentcore_main.py` call
+`verify_cognito_runtime_identity` (`backend/src/runtime_identity.py`), which:
+
+- reads only the forwarded `Authorization` header and requires the `Bearer`
+  scheme; body fields and custom passthrough headers are not inputs;
+- requires the deployment bindings `GBAW_COGNITO_ISSUER` (an `https://` issuer)
+  and `GBAW_COGNITO_CLIENT_ID`, and rejects the request when either is missing
+  (both deployment paths resolve them from the base stack's Cognito outputs);
+- verifies the RS256 signature against the issuer's JWKS, the issuer, and
+  expiry (30-second leeway), and requires `sub`, `iss`, `client_id`,
+  `token_use`, `exp`, and `iat`;
+- requires `token_use=access` and `client_id` equal to
+  `GBAW_COGNITO_CLIENT_ID`. It does not check `aud`, because Cognito access
+  tokens carry the application client in `client_id`; and
+- rejects a malformed `sub`. For `cognito:groups` and `scope`, a string value
+  is first split on whitespace and a value of any other non-list type is
+  treated as empty; the request is then rejected if any entry is not a
+  string, is empty, is duplicated, or is longer than 256 characters. The
+  frontend is stricter on type and looser on duplicates: it accepts only an
+  array for `cognito:groups` and only a string for `scope`, and it removes
+  duplicate entries instead of rejecting them.
+
+The runtime then requires the verified groups to contain `admin` or `users`,
+the same gate as the frontend. A verification failure or a missing group
+returns the same generic identity-verification message, and the orchestrator
+does not run. The runtime checks the Cognito bindings on each request, not at
+startup, and returns these rejections as the invocation's text response
+rather than as an HTTP error status. A runtime with missing bindings therefore
+starts normally and rejects every request; monitor the runtime's
+`Rejected request` warning log lines rather than HTTP status codes.
+
+Neither tier checks token revocation. Removing a user from `admin` or `users`,
+or signing the user out, takes effect at both tiers when the current access
+token expires.
+
+With a verified identity, the runtime rebuilds every authority field of the
+request context from the token and the deployment bindings:
+
+| Field | Verified source |
+|---|---|
+| `user_id`, `actor_id` | Verified `sub` |
+| `client_id` | Verified `client_id` |
+| `audience` | A copy of the verified `client_id`; the token's `aud` is not checked |
+| `groups` | Verified `cognito:groups` |
+| `scopes` | Verified `scope` |
+| `tenant` | `GBAW_TENANT_ID` |
+| `workspace` | `GBAW_WORKSPACE_ID` |
+
+The runtime `audience` field is not a verified audience and must not satisfy
+an audience check. The frontend can bind an expected audience through
+`GBAW_COGNITO_AUDIENCE`; the runtime does not receive or enforce that value.
+
+Both deployment paths always pass `GBAW_TENANT_ID` and `GBAW_WORKSPACE_ID` to
+the runtime and the same values to the frontend stack. They resolve them
+through `config/load_deployment_settings.py`, which uses `default-tenant` and
+`default-workspace` when they are not set. A runtime deployed some other way
+with either binding unset also falls back to those defaults
+(`backend/src/config/settings.py`), while the frontend returns `503` when its
+bindings are missing. Set both explicitly for any deployment outside the
+provided scripts.
+
+`validate_user_context` (`backend/src/utils/security.py`) still allowlists and
+bounds the body's `user_context` keys, but in hosted mode those values supply
+only presentation fields such as `username` and `display_name`, and the memory
+session ID. The request context also carries the whole validated body as
+`user_info`, including any `groups`, `is_admin`, `tenant`, and `workspace` the
+caller sent. `user_info` is unverified caller input: never read it for
+authorization. No current code does, so body identity cannot elevate or
+replace an authority field.
+When shared cost-report snapshots are enabled, a body `user_id` that differs
+from the verified subject is rejected (`resolve_scope_actor` in
+`backend/src/agents/cost_report_scope.py`).
+
+The minimum source-control read contract is `user_id`, `groups`, `tenant`, and
+`workspace` from that rebuilt context. Read authorization must use it and the
+existing connector policy; it must not create another workspace model or
+accept identity through tool input.
+
+Tests: `backend/tests/unit/test_runtime_jwt_identity_unit.py` covers the
+verifier. The hosted-identity cases in
+`backend/tests/unit/test_agentcore_startup_unit.py` cover missing bindings,
+the group gate, and the bypass flag being ignored in hosted mode;
+`test_invoke_agent_with_context` checks that body groups, tenant, and
+workspace are replaced by verified values, and
+`test_shared_mode_rejects_actor_mismatch` checks the cost-report actor check.
+
+## Local Identity Bypass
+
+Local development has no Cognito sign-in in front of the backend, so each side
+has its own explicit bypass. Neither may be enabled or emulated in a hosted
+environment.
+
+**Frontend.** The adapter skips access-token verification only when
+`NODE_ENV` is not `production` and `NEXT_PUBLIC_SKIP_AUTH=true`
+(`verifyAccessToken` in `ui/src/pages/api/copilot/chat.ts`). `NODE_ENV` alone
+is not enough, because a hosted preview build can also be non-production.
+Under the bypass there is no trusted principal, so the group gate does not
+apply and no groups, tenant, or workspace are forwarded. The same gate also
+turns off the same-origin check on state-changing requests (`isSameOrigin` in
+`ui/src/utils/csrf.ts`). When it calls a local runtime, the adapter sends a
+`user_id` derived from the frontend server process's AWS STS identity, which
+is the same for every caller; it does not identify the HTTP caller.
+
+**Runtime.** `invoke_agent` skips `verify_cognito_runtime_identity` only when
+`GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true` and `GBAW_HOSTED_RUNTIME` is not
+`true` (`ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME`). These two
+environment flags are the only guard on the runtime bypass.
+`GBAW_HOSTED_RUNTIME=true` on its own enforces verification on every request,
+whatever the bypass flag says. Both flags are read in
+`backend/src/config/settings.py` and default to `false`.
+`scripts/dev/start.sh` sets the bypass and forces `GBAW_HOSTED_RUNTIME=false`;
+both deployment environment builders set `GBAW_HOSTED_RUNTIME=true`
+(`scripts/deploy.sh` and
+`scripts/powershell/Private/New-GameAgentAgentCoreEnvArgs.ps1`). Under the
+bypass the runtime takes `user_id`, `groups`, `scopes`, `client_id`,
+`audience`, `tenant`, and `workspace` from the validated body `user_context`,
+with `user_id` defaulting to `anonymous`. If shared cost-report snapshots are
+configured, the request is still rejected, because shared reuse requires a
+verified actor.
+
+The two runtime flags also decide the listener address
+(`resolve_runtime_host` in `backend/src/config/settings.py`). A local run binds
+`127.0.0.1`. A hosted run binds all interfaces only when the bypass is off.
+`GBAW_HOSTED_RUNTIME=true` together with
+`GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true` raises `RuntimeBindError` at startup.
+This is a guard against configuration drift: hosted mode already ignores the
+bypass for every request. `backend/tests/unit/test_runtime_bind_unit.py`
+covers these cases.
+
+**What the bypass means.** With the bypass on, neither tier authenticates its
+caller. The frontend and the runtime accept requests from anything that can
+reach them, the runtime takes groups, tenant, and workspace from the request
+body, and every invocation runs with the developer's AWS credentials. The
+loopback bind limits which hosts can connect; it is not authentication. Use
+the bypass only on a single-user development machine, keep both listeners on
+loopback (no published ports, tunnels, or proxies), and do not enable the
+source-control connector or point the runtime at accounts holding sensitive
+data while the bypass is on.
 
 ## Approval Identity
 
@@ -157,10 +322,14 @@ or raw session/thread identifiers.
   log line must stay tied to a specific principal or session across lines, it
   carries a bounded, non-reversible token rather than the raw value: the backend
   uses `redact_identifier()` in `backend/src/utils/security.py` (a keyed
-  HMAC-SHA-256 prefix over a random per-process key) and the frontend uses
-  `redact()` in `ui/src/utils/logger.ts`. The HMAC key is random per process and
-  is never read from the environment, so a token is stable only within a single
-  process and does not correlate across processes, restarts, or tiers. The
+  HMAC-SHA-256 prefix over a random per-instance key) and the frontend uses
+  `redact()` in `ui/src/utils/logger.ts`. The backend HMAC key is generated from
+  `os.urandom` on first use, never at import, and is never read from the
+  environment. The runtime discards any key created before an instance's first
+  invocation (`backend/src/utils/runtime_instance.py`), so on AgentCore Runtime
+  platform version V2, where instances are restored from one startup snapshot,
+  each instance uses its own key. A token is stable only within a single
+  instance and does not correlate across instances, restarts, or tiers. The
   frontend also logs AgentCore's service request ID from the `x-amzn-RequestId`
   response header, which identifies the invocation to the service; it comes
   from a different header than the request ID the runtime container logs, so
@@ -194,9 +363,12 @@ or raw session/thread identifiers.
   and logs. Separately governed diagnostic paths that do not carry prompt or
   identity values retain the exception message to classify the failure: startup
   credential and container pre-warm checks and the memory-ID config read in
-  `agentcore_main`, the GameLift specialist's AWS SDK describe/list calls, the
-  Cost Explorer diagnostic path, the cost-report snapshot store's DynamoDB
-  failure paths, and the Bedrock Prompt Management load fallback. Prepared
+  `agentcore_main`, the Cost Explorer diagnostic path, the cost-report
+  snapshot store's DynamoDB failure paths, and the Bedrock Prompt Management
+  load fallback. The GameLift specialist's AWS SDK calls do not keep the
+  message: each failure logs only a code-owned operation name, the typed error
+  code, and a correlation token (`log_sanitized_failure()` in
+  `backend/src/agents/gamelift_projections.py`). Prepared
   operations and executor payloads must not contain tokens, email addresses, or
   display names.
 
