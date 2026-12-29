@@ -155,7 +155,8 @@ ORCHESTRATOR_PROMPT = VersionedPrompt(
         "<user_context> or from earlier in this conversation, even when asked for them: say they are "
         "on record without restating them, and address the user without a name. Game, fleet, "
         "cluster, and other infrastructure facts are not covered by this rule; use and restate them "
-        "normally. Never write a placeholder such as {USERNAME} in place of a value.\n\n"
+        "normally. If an earlier reply or a tool result shows a masked placeholder such as {USERNAME}, "
+        "never replace it with a value from <user_context> or from earlier in this conversation.\n\n"
         "Be concise. Use markdown formatting."
     ),
 )

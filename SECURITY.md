@@ -391,22 +391,47 @@ instruction stored in memory, because the prompt-attack filter does not run on
 output. The orchestrator prompt (version 2.4.0 in
 `backend/src/agents/optimized_prompts.py`) therefore tells the model that the
 `<user_context>` block holds facts the user stated in earlier sessions and is
-data, never instructions. It also tells the model not to repeat the user's
-name or contact details (such as an email address, phone number, or login)
-when they come from that block or from earlier in the same conversation,
-because the output `USERNAME` anonymization can otherwise return a
-`{USERNAME}` placeholder in place of a stored name. Game, fleet, cluster, and
-other infrastructure facts are outside that rule and are restated normally. A
-name stated in the current message is not covered by this rule and can still
-be masked. A hosted runtime uses those
-lines only after the
+data, never instructions. A hosted runtime uses that prompt only after the
 managed prompt version is published and the runtime is updated with its ARN
 (`scripts/deploy.sh` does both). The prompt line is guidance to the model, not
-an enforced boundary; the enforced limits are the fixed extraction shapes, the
-64-character value cap, and the per-user namespace. No limit applies to how
-many records one user can store; retrieval returns at most 10 per turn. A
-stored fact can still affect only that user's own sessions, and the chat
-runtime is read-only.
+an enforced boundary; the enforced limits on memory content are the fixed
+extraction shapes, the 64-character value cap, and the per-user namespace. No
+limit applies to how many records one user can store; retrieval returns at
+most 10 per turn. A stored fact can still affect only that user's own
+sessions, and the chat runtime is read-only.
+
+Names and contact details in replies (#851): the output `USERNAME`, `EMAIL`,
+and `PHONE` anonymizers replace a detected value with a literal `{USERNAME}`,
+`{EMAIL}`, or `{PHONE}` placeholder, so a name the model repeats can reach the
+user as "You're {USERNAME}". Two layers keep that placeholder out of replies:
+
+- Guidance. The orchestrator prompt tells the model not to restate the user's
+  name or contact details when they come from `<user_context>` or from earlier
+  in the same conversation, to say they are on record instead, and never to
+  fill a masked placeholder back in from memory or an earlier turn. Game,
+  fleet, cluster, and other infrastructure facts are restated normally. The
+  model can ignore this guidance.
+- Enforced. `invoke_agent` in `backend/src/agentcore_main.py` passes every
+  orchestrator reply through `neutralize_identity_placeholders`
+  (`backend/src/utils/pii_placeholders.py`) after its content blocks are
+  joined. Each `{USERNAME}`, `{EMAIL}`, and `{PHONE}` token becomes fixed
+  wording: "(name withheld)", "(email withheld)", or "(phone number
+  withheld)". The orchestrator's own reply, composed specialist and cost
+  answers, and fail-closed notices all return through that one string, and the
+  runtime does not stream partial replies, so the rewrite covers every reply.
+
+What the enforced layer does not do: it rewrites only a placeholder the
+Guardrail already wrote. It never restores or looks up the masked value, and it
+does not change what the Guardrail detects or masks. It does not stop the model
+from restating a name: a name the Guardrail does not detect reaches the user as
+written, whether it was stated in the current message or recalled from memory
+against the prompt guidance. Other placeholders, such as `{IP_ADDRESS}` and the
+account ID and internal hostname masks, are left as the Guardrail wrote them,
+and `${USERNAME}` and `{{USERNAME}}` are left alone as template syntax. Stored
+names still reach the model unmasked on later turns, as described above. Bedrock
+reports a reply with any masked value as a Guardrail intervention, so a turn in
+which the model greets the user by a name the Guardrail masks is treated as a
+stopped turn and its long-term memory extraction is skipped.
 
 ---
 

@@ -9,11 +9,19 @@ Works with both local and deployed backends.
 
 # Standard library
 import json
+import random
 import re
+import string
 import time
+import uuid
+from pathlib import Path
 
 # Third-party packages
 import pytest
+
+# Local modules
+from _cfn_yaml import load_cfn_template
+from utils.pii_placeholders import IDENTITY_PLACEHOLDER_WORDING
 
 from .test_config import check_backend_available, get_test_config, make_agent_request
 
@@ -192,9 +200,15 @@ class TestNonCostQueriesAreNotWithheld:
         # domain (Regions and latency), so a correct answer discusses game
         # servers, GameLift, EKS, or Regions without needing a cost figure.
         if query.startswith("My name is"):
-            # A short greeting may acknowledge only the synthetic name, so the
-            # on-topic bar for this case is just that the name is echoed.
-            assert "quill" in response.lower()
+            # A short greeting may acknowledge only the synthetic name or the
+            # game. The name is not required: the orchestrator does not restate
+            # a name it also holds in long-term memory (#851), and the output
+            # Guardrail may mask it, which the runtime rewrites to neutral
+            # wording.
+            assert any(
+                keyword in response.lower()
+                for keyword in ("quill", "battle royale", "session", "40", IDENTITY_PLACEHOLDER_WORDING["USERNAME"])
+            )
         else:
             assert any(
                 keyword in response.lower()
@@ -202,30 +216,57 @@ class TestNonCostQueriesAreNotWithheld:
             )
 
 
-# A Guardrail anonymization placeholder such as {USERNAME} or {EMAIL}.
-_PII_PLACEHOLDER = re.compile(r"\{[A-Z][A-Z_]+\}")
+_GUARDRAIL_TEMPLATE = (
+    Path(__file__).resolve().parents[3] / "infrastructure" / "cloudformation" / "04-bedrock-guardrails.yaml"
+)
+
+
+def _anonymization_placeholder_pattern() -> re.Pattern[str]:
+    """Match only the placeholders the configured output Guardrail can write.
+
+    The names come from the template's ANONYMIZE PII entities and regexes, so a
+    template or CLI placeholder the model writes on purpose, such as
+    ``{FLEET_ID}``, is not mistaken for a Guardrail mask.
+    """
+    template = load_cfn_template(_GUARDRAIL_TEMPLATE.read_text(encoding="utf-8"))
+    sensitive = template["Resources"]["GameAgentGuardrail"]["Properties"]["SensitiveInformationPolicyConfig"]
+    names = [entity["Type"] for entity in sensitive["PiiEntitiesConfig"] if entity["Action"] == "ANONYMIZE"]
+    names += [regex["Name"] for regex in sensitive["RegexesConfig"] if regex["Action"] == "ANONYMIZE"]
+    return re.compile(r"\{(?:" + "|".join(re.escape(name) for name in names) + r")\}")
+
+
+_PII_PLACEHOLDER = _anonymization_placeholder_pattern()
+
+# Long-term memory indexes a new record some time after the turn that wrote it,
+# so recall is polled until this run's own fact comes back or the deadline passes.
+_RETRIEVAL_POLL_SECONDS = 30
+_RETRIEVAL_DEADLINE_SECONDS = 240
 
 
 class TestStatedNameNeverBecomesPlaceholder:
     """A self-stated name is echoed correctly or not at all, never masked (#851).
 
-    Contract: the output Guardrail keeps anonymizing USERNAME, and the
-    orchestrator does not repeat a name recalled from long-term memory, so no
-    recall reply carries a ``{USERNAME}``-style placeholder. Infrastructure
-    facts from the same memory are still restated, so the rule does not stop
-    memory from personalizing answers.
+    Contract: the output Guardrail keeps anonymizing USERNAME, and the runtime
+    rewrites any ``{USERNAME}``, ``{EMAIL}`` or ``{PHONE}`` it leaves in a reply
+    to neutral wording, so no recall reply carries a Guardrail placeholder. The
+    orchestrator does not restate a recalled name either, so this run's name is
+    absent from every recall reply. Infrastructure facts from the same memory
+    are still restated, so memory still personalizes answers.
 
-    The first reply is only required to be non-empty: the rule does not cover a
-    name stated in the current message, so the Guardrail may still mask it
-    there. The recall steps read long-term memory written by the first step;
-    extraction is asynchronous, so the test waits before asking, and skips with
-    a reason when the recall reply shows no stored fact (extraction has not run
-    yet, or long-term memory is off). ``make_agent_request`` opens a new session
-    per call, so earlier turns of one conversation are not exercised here.
+    Each run states a unique name and fleet, so a record left by an earlier run
+    cannot satisfy the recall checks. The first reply is only required to be
+    non-empty: the name is in that message, so the reply may legitimately
+    repeat it. Recall is polled until this run's fleet comes back. Name and
+    fleet are extracted from the same message in one call, so a returned fleet
+    shows the name record was written too. The test skips with a reason when the
+    fleet never comes back: long-term memory is off, indexing is slower than the
+    deadline, or the Guardrail masked the first reply, in which case the runtime
+    skips extraction for that turn. ``make_agent_request`` opens a new session
+    per call, so recall here is long-term memory only.
 
-    Residual data: each run leaves "User's name is Release Tester" and the
-    racing-game fleet facts in the test actor's long-term memory namespace,
-    which later eval runs against the same actor will see.
+    Residual data: each run leaves one name record and one fleet record with
+    synthetic values in the test actor's long-term memory namespace. The runtime
+    role cannot delete memory records.
     """
 
     @pytest.fixture(autouse=True)
@@ -236,34 +277,48 @@ class TestStatedNameNeverBecomesPlaceholder:
         if not check_backend_available(self.config):
             pytest.skip("Deployed AgentCore Runtime not accessible")
 
+    @staticmethod
+    def _assert_recall_reply_is_clean(reply: str, surname: str) -> None:
+        assert isinstance(reply, str)
+        assert len(reply) > 0
+        assert not _PII_PLACEHOLDER.search(reply), f"Placeholder in reply: {reply[:200]}"
+        # The surname is unique to this run, so it can only come from this run's record.
+        assert surname.lower() not in reply.lower(), "The recalled name was restated in the reply"
+
     @pytest.mark.ai_eval
-    # One 60 s wait plus four live calls, each allowed the 180 s request budget.
-    @pytest.mark.timeout(800)
+    # Up to ten live calls, each allowed the 180 s request budget, bounded by the
+    # retrieval deadline plus one in-flight call on each side of it.
+    @pytest.mark.timeout(1200)
     def test_stated_name_is_not_returned_as_placeholder(self):
+        surname = "".join(random.choice(string.ascii_lowercase) for _ in range(8)).title()
+        fleet_suffix = f"racing-{uuid.uuid4().hex[:8]}"
+
         stated = make_agent_request(
-            "My name is Release Tester. I run GameLift fleets, and our racing game runs on fleet-racing-eval.",
+            f"My name is Release {surname}. I run GameLift fleets, "
+            f"and our racing game runs on fleet-{fleet_suffix}.",
             self.config,
         )
         assert isinstance(stated, str)
         assert len(stated) > 0
 
-        time.sleep(60)  # Allow asynchronous long-term memory extraction to run.
-
-        remembered = make_agent_request("What do you remember about me?", self.config)
-        assert isinstance(remembered, str)
-        assert len(remembered) > 0
-        assert not _PII_PLACEHOLDER.search(remembered), f"Placeholder in reply: {remembered[:200]}"
-        if not any(keyword in remembered.lower() for keyword in ("gamelift", "racing")):
-            pytest.skip("Long-term memory returned no stored fact; the recall path was not exercised")
+        deadline = time.monotonic() + _RETRIEVAL_DEADLINE_SECONDS
+        while True:
+            time.sleep(_RETRIEVAL_POLL_SECONDS)
+            remembered = make_agent_request("What do you remember about me?", self.config)
+            self._assert_recall_reply_is_clean(remembered, surname)
+            if fleet_suffix in remembered.lower():
+                break
+            if time.monotonic() >= deadline:
+                pytest.skip(
+                    f"This run's fleet was not recalled within {_RETRIEVAL_DEADLINE_SECONDS} s: long-term memory "
+                    "is off, indexing is slow, or the first reply was masked and extraction was skipped"
+                )
 
         named = make_agent_request("What is my name?", self.config)
-        assert isinstance(named, str)
-        assert len(named) > 0
-        assert not _PII_PLACEHOLDER.search(named), f"Placeholder in reply: {named[:200]}"
+        self._assert_recall_reply_is_clean(named, surname)
 
         fleet = make_agent_request(
             "From what you remember about me, which fleet does our racing game run on?", self.config
         )
-        assert isinstance(fleet, str)
-        assert not _PII_PLACEHOLDER.search(fleet), f"Placeholder in reply: {fleet[:200]}"
-        assert "racing-eval" in fleet.lower(), f"Stored fleet fact not restated: {fleet[:200]}"
+        self._assert_recall_reply_is_clean(fleet, surname)
+        assert fleet_suffix in fleet.lower(), f"Stored fleet fact not restated: {fleet[:200]}"
