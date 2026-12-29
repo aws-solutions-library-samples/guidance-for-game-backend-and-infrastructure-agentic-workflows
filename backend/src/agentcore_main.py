@@ -449,7 +449,9 @@ def invoke_agent(prompt, context=None):
         # the request context are rebuilt from that token and the deployment
         # bindings, so body values cannot set them. Body identity is used for those
         # fields only under the local bypass (GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true
-        # with GBAW_HOSTED_RUNTIME not true). See docs/IDENTITY_AND_AUTHORIZATION.md.
+        # with GBAW_HOSTED_RUNTIME not true), which authenticates no caller and
+        # must stay on loopback. `user_info` below keeps the unverified body copy;
+        # never read it for authorization. See docs/IDENTITY_AND_AUTHORIZATION.md.
         logger.info("🔒 Security: Validating input...")
         try:
             user_prompt = validate_prompt(user_prompt, strict_mode=False)
