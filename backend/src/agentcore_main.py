@@ -61,10 +61,13 @@ from config.settings import (
     DEPLOYMENT_TENANT_ID,
     DEPLOYMENT_WORKSPACE_ID,
     HOSTED_RUNTIME,
+    HOSTED_RUNTIME_SIGNAL,
+    HostedSignals,
     RATE_LIMIT_MAX_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
     RUNTIME_PORT,
     USE_BEDROCK_SESSIONS,
+    RuntimeConfigurationError,
     hosted_bindings_missing,
     local_identity_bypass_active,
     resolve_runtime_host,
@@ -372,6 +375,15 @@ else:
     logger.info("ℹ️  Bedrock Sessions disabled")
 
 
+def _hosted_signals() -> HostedSignals:
+    """Return the hosted-runtime signals the identity decisions read."""
+    return {
+        "hosted_runtime": HOSTED_RUNTIME or HOSTED_RUNTIME_SIGNAL,
+        "cognito_issuer": COGNITO_ISSUER,
+        "cognito_client_id": COGNITO_CLIENT_ID,
+    }
+
+
 @app.entrypoint
 def invoke_agent(prompt, context=None):
     """
@@ -466,17 +478,14 @@ def invoke_agent(prompt, context=None):
             return "I'm sorry, but your request could not be processed due to security restrictions."
 
         shared_report_mode = COST_SNAPSHOT_STORE_REQUIRED or bool(COST_SNAPSHOT_TABLE_NAME)
-        if hosted_bindings_missing(
-            hosted_runtime=HOSTED_RUNTIME,
-            cognito_issuer=COGNITO_ISSUER,
-            bindings_configured=DEPLOYMENT_BINDINGS_CONFIGURED,
-        ):
+        if hosted_bindings_missing(bindings_configured=DEPLOYMENT_BINDINGS_CONFIGURED, **_hosted_signals()):
+            # run_server refuses to start in this state; this is a second check.
+            # Answer like an identity failure so a caller cannot tell the two apart.
             logger.error("❌ Hosted runtime is missing its tenant or workspace binding; refusing request")
-            return "I'm sorry, but the runtime is not configured correctly. Please contact support."
+            return "I'm sorry, but your request could not be processed due to an identity verification issue."
         local_identity_bypass = local_identity_bypass_active(
-            hosted_runtime=HOSTED_RUNTIME,
             allow_local_identity_bypass=ALLOW_LOCAL_IDENTITY_BYPASS,
-            cognito_issuer=COGNITO_ISSUER,
+            **_hosted_signals(),
         )
         if not local_identity_bypass:
             try:
@@ -678,6 +687,14 @@ def run_server():
         allow_local_identity_bypass=ALLOW_LOCAL_IDENTITY_BYPASS,
     )
 
+    if hosted_bindings_missing(bindings_configured=DEPLOYMENT_BINDINGS_CONFIGURED, **_hosted_signals()):
+        raise RuntimeConfigurationError(
+            "Refusing to start: the runtime is hosted (GBAW_HOSTED_RUNTIME or a "
+            "Cognito binding is set) but GBAW_TENANT_ID or GBAW_WORKSPACE_ID is "
+            "empty. The deployment scripts always set both; redeploy, or unset the "
+            "hosted settings for local development."
+        )
+
     logger.info("🤖 Starting AgentCore Runtime...")
     logger.info(f"🔧 Mode: {'hosted (all-interfaces container bind)' if HOSTED_RUNTIME else 'local (loopback)'}")
 
@@ -689,10 +706,23 @@ def run_server():
     # not print one, and we must never advertise the bind host in a URL when it
     # is 0.0.0.0 (that is a bind wildcard, not a reachable address).
     local_dev_backend = local_identity_bypass_active(
-        hosted_runtime=HOSTED_RUNTIME,
         allow_local_identity_bypass=ALLOW_LOCAL_IDENTITY_BYPASS,
-        cognito_issuer=COGNITO_ISSUER,
+        **_hosted_signals(),
     )
+    if ALLOW_LOCAL_IDENTITY_BYPASS and not local_dev_backend:
+        disabled_by = [
+            name
+            for name, present in (
+                ("GBAW_HOSTED_RUNTIME", HOSTED_RUNTIME or HOSTED_RUNTIME_SIGNAL),
+                ("GBAW_COGNITO_ISSUER", bool(COGNITO_ISSUER)),
+                ("GBAW_COGNITO_CLIENT_ID", bool(COGNITO_CLIENT_ID)),
+            )
+            if present
+        ]
+        logger.warning(
+            "⚠ GBAW_ALLOW_LOCAL_IDENTITY_BYPASS is ignored because hosted settings are present: "
+            f"{', '.join(disabled_by)}. Every request needs a verified Cognito access token."
+        )
     if local_dev_backend:
         logger.info(f"🌐 Listening on: http://{host}:{RUNTIME_PORT}")
         logger.info(

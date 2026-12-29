@@ -75,6 +75,11 @@ start_agentcore() {
     # with the bypass above, that combination would fail closed anyway, but this
     # keeps `./dev-start.sh` binding loopback (127.0.0.1) rather than refusing.
     export GBAW_HOSTED_RUNTIME=false
+    # A Cognito issuer or client ID binding also marks the runtime as hosted and
+    # turns the bypass off. Export them empty (not unset) so neither an inherited
+    # value nor one in ui/.env.local can reach this local backend.
+    export GBAW_COGNITO_ISSUER=""
+    export GBAW_COGNITO_CLIENT_ID=""
 
     # Auto-detect and set Memory ID if available
     if [ -f ".bedrock_agentcore.yaml" ]; then

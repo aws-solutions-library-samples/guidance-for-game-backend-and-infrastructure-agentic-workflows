@@ -83,8 +83,9 @@ overview or review prose.
   output, browser-supplied identity, or custom passthrough headers.
 - Local identity bypasses have explicit, separate guards: the frontend requires
   non-production `NODE_ENV` and `NEXT_PUBLIC_SKIP_AUTH=true`, while the runtime
-  requires `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true` and
-  `GBAW_HOSTED_RUNTIME=false`. `scripts/dev/start.sh` sets the runtime flag.
+  requires `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true`, `GBAW_HOSTED_RUNTIME=false`,
+  and empty Cognito issuer and client ID bindings. `scripts/dev/start.sh` sets
+  the runtime flags.
   Do not enable or emulate either bypass in a hosted environment.
 - `GBAW_ORCHESTRATOR_MODEL_ID` and `GBAW_SPECIALIST_MODEL_ID` are independent
   roles, not failover models. They take precedence over the legacy

@@ -115,16 +115,18 @@ def _invoke_with(monkeypatch, **overrides):
         "_CREDENTIALS_OK": True,
         "ALLOW_LOCAL_IDENTITY_BYPASS": True,
         "HOSTED_RUNTIME": False,
+        "HOSTED_RUNTIME_SIGNAL": False,
         "COGNITO_ISSUER": "",
+        "COGNITO_CLIENT_ID": "",
         "DEPLOYMENT_BINDINGS_CONFIGURED": True,
         "COST_SNAPSHOT_STORE_REQUIRED": False,
         "COST_SNAPSHOT_TABLE_NAME": None,
     }
     defaults.update(overrides)
     for name, value in defaults.items():
-        monkeypatch.setattr(agentcore_main, name, value, raising=False)
+        monkeypatch.setattr(agentcore_main, name, value)
     calls: list[object] = []
-    monkeypatch.setattr(agentcore_main, "run_orchestrator", lambda *a, **k: calls.append(1) or "ok", raising=False)
+    monkeypatch.setattr(agentcore_main, "run_orchestrator", lambda *a, **k: calls.append(1) or "ok")
     result = agentcore_main.invoke_agent({"prompt": "hello", "user_context": {"user_id": "u-1", "session_id": "s-1"}})
     return result, calls
 
@@ -135,9 +137,28 @@ def test_local_bypass_still_works_without_hosted_signals(monkeypatch):
     assert calls
 
 
-def test_bypass_is_refused_when_issuer_binding_is_present(monkeypatch):
-    result, calls = _invoke_with(monkeypatch, COGNITO_ISSUER=ISSUER)
-    assert result != "ok"
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"COGNITO_ISSUER": ISSUER},
+        {"COGNITO_CLIENT_ID": "web-client"},
+        {"HOSTED_RUNTIME_SIGNAL": True},
+    ],
+    ids=["issuer", "client-id", "malformed-hosted-flag"],
+)
+def test_bypass_is_refused_when_a_hosted_signal_is_present(monkeypatch, overrides):
+    # Local modules
+    from runtime_identity import RuntimeIdentityError
+
+    verifier_calls: list[object] = []
+
+    def _reject(*args, **kwargs):
+        verifier_calls.append(1)
+        raise RuntimeIdentityError()
+
+    result, calls = _invoke_with(monkeypatch, verify_cognito_runtime_identity=_reject, **overrides)
+    assert "identity verification" in result
+    assert verifier_calls, "the Cognito verifier must run once the bypass is refused"
     assert not calls
 
 
@@ -148,5 +169,6 @@ def test_hosted_runtime_without_bindings_fails_closed(monkeypatch):
         ALLOW_LOCAL_IDENTITY_BYPASS=False,
         DEPLOYMENT_BINDINGS_CONFIGURED=False,
     )
-    assert "not configured correctly" in result
+    # Same answer as an identity failure, so callers cannot probe configuration.
+    assert "identity verification" in result
     assert not calls

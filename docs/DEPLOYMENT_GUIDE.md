@@ -1019,8 +1019,8 @@ The profile names track the current model generation (`GameAgent-Orchestrator-Cl
 | `GBAW_SPECIALIST_MODEL_ID` | No | `global.anthropic.claude-sonnet-5-5` | All specialist models/profiles |
 | `GBAW_BEDROCK_MODEL_ID` | No | unset | Legacy orchestrator alias |
 | `GBAW_BEDROCK_MODEL_ID_SECONDARY` | No | unset | Legacy specialist alias |
-| `GBAW_TENANT_ID` | No | `default-tenant` | Server-side trusted tenant binding; a hosted runtime refuses requests while it is empty (`deploy.sh` and the PowerShell path always set it) |
-| `GBAW_WORKSPACE_ID` | No | `default-workspace` | Server-side trusted workspace binding; a hosted runtime refuses requests while it is empty |
+| `GBAW_TENANT_ID` | No | `default-tenant` | Server-side trusted tenant binding; a hosted runtime refuses to start while it is empty (`deploy.sh` and the PowerShell path always set it) |
+| `GBAW_WORKSPACE_ID` | No | `default-workspace` | Server-side trusted workspace binding; a hosted runtime refuses to start while it is empty |
 | `NEXT_PUBLIC_SKIP_AUTH` | No | false | Skip auth (dev only) |
 | `GBAW_MEMORY_LONG_TERM_ENABLED` | No | true | Enable cross-session memory |
 | `GBAW_BEDROCK_GUARDRAIL_ENABLED` | No | true | Enable AI safety Guardrails |

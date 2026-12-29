@@ -136,6 +136,10 @@ class TestEntrypointBindDecision:
             patch.object(src_entry, "HOSTED_RUNTIME", False),
             patch.object(src_entry, "ALLOW_LOCAL_IDENTITY_BYPASS", True),
             patch.object(src_entry, "app", _App()),
+            patch.object(src_entry, "HOSTED_RUNTIME_SIGNAL", False),
+            patch.object(src_entry, "COGNITO_ISSUER", ""),
+            patch.object(src_entry, "COGNITO_CLIENT_ID", ""),
+            patch.object(src_entry, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
         ):
             src_entry.run_server()
 
@@ -156,6 +160,10 @@ class TestEntrypointBindDecision:
             patch.object(src_entry, "HOSTED_RUNTIME", True),
             patch.object(src_entry, "ALLOW_LOCAL_IDENTITY_BYPASS", False),
             patch.object(src_entry, "app", _App()),
+            patch.object(src_entry, "HOSTED_RUNTIME_SIGNAL", False),
+            patch.object(src_entry, "COGNITO_ISSUER", ""),
+            patch.object(src_entry, "COGNITO_CLIENT_ID", ""),
+            patch.object(src_entry, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
         ):
             src_entry.run_server()
 
@@ -175,6 +183,10 @@ class TestEntrypointBindDecision:
             patch.object(src_entry, "HOSTED_RUNTIME", True),
             patch.object(src_entry, "ALLOW_LOCAL_IDENTITY_BYPASS", True),
             patch.object(src_entry, "app", _App()),
+            patch.object(src_entry, "HOSTED_RUNTIME_SIGNAL", False),
+            patch.object(src_entry, "COGNITO_ISSUER", ""),
+            patch.object(src_entry, "COGNITO_CLIENT_ID", ""),
+            patch.object(src_entry, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
         ):
             with pytest.raises(settings.RuntimeBindError):
                 src_entry.run_server()
@@ -277,6 +289,10 @@ class TestStartupMessageReflectsHost:
             patch.object(src_entry, "HOSTED_RUNTIME", hosted),
             patch.object(src_entry, "ALLOW_LOCAL_IDENTITY_BYPASS", bypass),
             patch.object(src_entry, "app", _App()),
+            patch.object(src_entry, "HOSTED_RUNTIME_SIGNAL", False),
+            patch.object(src_entry, "COGNITO_ISSUER", ""),
+            patch.object(src_entry, "COGNITO_CLIENT_ID", ""),
+            patch.object(src_entry, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
             patch.object(src_entry.logger, "info", side_effect=lambda m, *a, **k: messages.append(str(m))),
         ):
             src_entry.run_server()
@@ -338,6 +354,16 @@ class TestDevStartScript:
         # of the string in comments are fine; an active `export ...=true` is not).
         assert not re.search(r"export\s+GBAW_HOSTED_RUNTIME=true", source)
 
+    def test_dev_start_blanks_cognito_bindings_before_launching_backend(self):
+        # Empty exports (not unset) so load_dotenv cannot restore them from
+        # ui/.env.local; either one would turn the local bypass off.
+        source = self._source()
+        launch_idx = source.find("python src/agentcore_main.py")
+        for name in ("GBAW_COGNITO_ISSUER", "GBAW_COGNITO_CLIENT_ID"):
+            idx = source.find(f'export {name}=""')
+            assert idx != -1, f"dev-start must export an empty {name}"
+            assert idx < launch_idx
+
     def test_dev_start_exports_hosted_false_before_launching_backend(self):
         # Order matters: the export must precede the python launch so the child
         # process inherits it (and load_dotenv, which does not override the
@@ -377,22 +403,26 @@ class TestHostedIndicators:
     """The local identity bypass is refused when the runtime shows hosted signs."""
 
     @pytest.mark.parametrize(
-        ("hosted", "allow", "issuer", "expected"),
+        ("hosted", "allow", "issuer", "client_id", "expected"),
         [
-            (False, True, "", True),
-            (False, False, "", False),
-            (True, True, "", False),
-            (False, True, "https://issuer.example.test/pool", False),
-            (True, True, "https://issuer.example.test/pool", False),
+            (False, True, "", "", True),
+            (False, False, "", "", False),
+            (True, True, "", "", False),
+            (False, True, "https://issuer.example.test/pool", "", False),
+            (False, True, "", "example-client", False),
+            (True, True, "https://issuer.example.test/pool", "example-client", False),
         ],
     )
-    def test_local_identity_bypass_active(self, hosted, allow, issuer, expected):
+    def test_local_identity_bypass_active(self, hosted, allow, issuer, client_id, expected):
         # Local modules
         from config.settings import local_identity_bypass_active
 
         assert (
             local_identity_bypass_active(
-                hosted_runtime=hosted, allow_local_identity_bypass=allow, cognito_issuer=issuer
+                hosted_runtime=hosted,
+                allow_local_identity_bypass=allow,
+                cognito_issuer=issuer,
+                cognito_client_id=client_id,
             )
             is expected
         )
@@ -416,16 +446,122 @@ class TestHostedIndicators:
             is expected
         )
 
-    def test_settings_derive_bindings_from_raw_environment(self, monkeypatch):
-        monkeypatch.setenv("GBAW_TENANT_ID", "tenant-1")
-        monkeypatch.setenv("GBAW_WORKSPACE_ID", " ")
+    @pytest.mark.parametrize(
+        ("tenant", "workspace", "expected"),
+        [
+            ("tenant-1", " ", False),
+            (" ", "workspace-1", False),
+            (None, "workspace-1", False),
+            ("tenant-1", None, False),
+            ("tenant-1", "workspace-1", True),
+        ],
+    )
+    def test_settings_derive_bindings_from_raw_environment(self, monkeypatch, tenant, workspace, expected):
+        for name, value in (("GBAW_TENANT_ID", tenant), ("GBAW_WORKSPACE_ID", workspace)):
+            if value is None:
+                monkeypatch.delenv(name, raising=False)
+            else:
+                monkeypatch.setenv(name, value)
         # Local modules
         import config.settings as settings
 
         reloaded = importlib.reload(settings)
         try:
-            assert reloaded.DEPLOYMENT_BINDINGS_CONFIGURED is False
-            assert reloaded.DEPLOYMENT_WORKSPACE_ID == "default-workspace"
+            assert reloaded.DEPLOYMENT_BINDINGS_CONFIGURED is expected
+            if not expected:
+                assert reloaded.DEPLOYMENT_TENANT_ID and reloaded.DEPLOYMENT_WORKSPACE_ID
         finally:
             monkeypatch.undo()
             importlib.reload(settings)
+
+    @pytest.mark.parametrize(
+        ("raw", "hosted", "signal"),
+        [
+            (None, False, False),
+            ("", False, False),
+            ("false", False, False),
+            ("FALSE", False, False),
+            ("true", True, True),
+            ("TRUE", True, True),
+            (" true ", False, True),
+            ("1", False, True),
+            ("yes", False, True),
+        ],
+    )
+    def test_hosted_flag_parsing(self, monkeypatch, raw, hosted, signal):
+        if raw is None:
+            monkeypatch.delenv("GBAW_HOSTED_RUNTIME", raising=False)
+        else:
+            monkeypatch.setenv("GBAW_HOSTED_RUNTIME", raw)
+        # Local modules
+        import config.settings as settings
+
+        reloaded = importlib.reload(settings)
+        try:
+            assert reloaded.HOSTED_RUNTIME is hosted
+            assert reloaded.HOSTED_RUNTIME_SIGNAL is signal
+        finally:
+            monkeypatch.undo()
+            importlib.reload(settings)
+
+
+class TestRunServerHostedChecks:
+    """run_server refuses a hosted runtime without bindings and explains a refused bypass."""
+
+    def _run(self, *, hosted=False, signal=False, bypass=True, issuer="", client_id="", bindings=True):
+        # Local modules
+        import agentcore_main as src_entry
+
+        ran = {}
+
+        class _App:
+            def run(self, host=None, port=None):
+                ran["host"] = host
+
+        info: list[str] = []
+        warnings: list[str] = []
+        with (
+            patch.object(src_entry, "HOSTED_RUNTIME", hosted),
+            patch.object(src_entry, "HOSTED_RUNTIME_SIGNAL", signal),
+            patch.object(src_entry, "ALLOW_LOCAL_IDENTITY_BYPASS", bypass),
+            patch.object(src_entry, "COGNITO_ISSUER", issuer),
+            patch.object(src_entry, "COGNITO_CLIENT_ID", client_id),
+            patch.object(src_entry, "DEPLOYMENT_BINDINGS_CONFIGURED", bindings),
+            patch.object(src_entry, "app", _App()),
+            patch.object(src_entry.logger, "info", side_effect=lambda m, *a, **k: info.append(str(m))),
+            patch.object(src_entry.logger, "warning", side_effect=lambda m, *a, **k: warnings.append(str(m))),
+        ):
+            src_entry.run_server()
+        return ran, "\n".join(info), "\n".join(warnings)
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"hosted": True, "bypass": False},
+            {"issuer": "https://issuer.example.test/pool"},
+            {"client_id": "example-client"},
+            {"signal": True},
+        ],
+    )
+    def test_hosted_runtime_without_bindings_refuses_to_start(self, kwargs):
+        # Local modules
+        import config.settings as settings
+
+        with pytest.raises(settings.RuntimeConfigurationError):
+            self._run(bindings=False, **kwargs)
+
+    def test_local_runtime_without_bindings_still_starts(self):
+        ran, _, _ = self._run(bindings=False)
+        assert ran["host"] == LOOPBACK
+
+    def test_issuer_disables_curl_hint_and_explains_refused_bypass(self):
+        ran, info, warnings = self._run(issuer="https://issuer.example.test/pool")
+        assert ran["host"] == LOOPBACK
+        assert "curl -X POST" not in info
+        assert "Cognito access token" in info
+        assert "GBAW_COGNITO_ISSUER" in warnings
+
+    def test_no_warning_when_bypass_is_active(self):
+        _, info, warnings = self._run()
+        assert "curl -X POST" in info
+        assert "GBAW_ALLOW_LOCAL_IDENTITY_BYPASS" not in warnings

@@ -140,15 +140,45 @@ DEPLOYMENT_TENANT_ID = os.getenv("GBAW_TENANT_ID", "").strip() or "default-tenan
 DEPLOYMENT_WORKSPACE_ID = os.getenv("GBAW_WORKSPACE_ID", "").strip() or "default-workspace"
 COGNITO_ISSUER = os.getenv("GBAW_COGNITO_ISSUER", "").strip().rstrip("/")
 COGNITO_CLIENT_ID = os.getenv("GBAW_COGNITO_CLIENT_ID", "").strip()
+# The bind selection keeps its exact parse; config.telemetry_guard parses the
+# flag the same way and a test holds the two together.
 HOSTED_RUNTIME = os.getenv("GBAW_HOSTED_RUNTIME", "false").lower() == "true"
 ALLOW_LOCAL_IDENTITY_BYPASS = os.getenv("GBAW_ALLOW_LOCAL_IDENTITY_BYPASS", "false").lower() == "true"
-# The deployment builders set GBAW_HOSTED_RUNTIME=true and the Cognito issuer
-# binding together. Either one marks the runtime as hosted for identity decisions.
-HOSTED_RUNTIME_INDICATED = HOSTED_RUNTIME or bool(COGNITO_ISSUER)
+# Identity decisions read the hosted flag loosely: any value other than unset,
+# empty or "false" (for example "1" or "yes") counts as a hosted signal, so a
+# malformed flag cannot turn the local identity bypass on.
+HOSTED_RUNTIME_SIGNAL = os.getenv("GBAW_HOSTED_RUNTIME", "").strip().lower() not in ("", "false")
 # Raw (no default) bindings: the defaults above are for local runs only.
 DEPLOYMENT_BINDINGS_CONFIGURED = bool(
     os.getenv("GBAW_TENANT_ID", "").strip() and os.getenv("GBAW_WORKSPACE_ID", "").strip()
 )
+
+
+class HostedSignals(TypedDict):
+    """Keyword arguments shared by the hosted-signal identity predicates."""
+
+    hosted_runtime: bool
+    cognito_issuer: str
+    cognito_client_id: str
+
+
+class RuntimeConfigurationError(RuntimeError):
+    """Raised at startup when a hosted runtime lacks its tenant or workspace binding."""
+
+
+def hosted_runtime_indicated(
+    *,
+    hosted_runtime: bool,
+    cognito_issuer: str = "",
+    cognito_client_id: str = "",
+) -> bool:
+    """Return True when the runtime shows any sign of being hosted.
+
+    The deployment builders set the hosted flag and both Cognito bindings
+    together, so any one of them marks the runtime as hosted for identity
+    decisions. This is the single predicate for those decisions.
+    """
+    return bool(hosted_runtime) or bool(cognito_issuer) or bool(cognito_client_id)
 
 
 def local_identity_bypass_active(
@@ -156,19 +186,32 @@ def local_identity_bypass_active(
     hosted_runtime: bool,
     allow_local_identity_bypass: bool,
     cognito_issuer: str = "",
+    cognito_client_id: str = "",
 ) -> bool:
     """Return True only for a local runtime that shows no sign of being hosted."""
-    return bool(allow_local_identity_bypass) and not hosted_runtime and not cognito_issuer
+    return bool(allow_local_identity_bypass) and not hosted_runtime_indicated(
+        hosted_runtime=hosted_runtime,
+        cognito_issuer=cognito_issuer,
+        cognito_client_id=cognito_client_id,
+    )
 
 
 def hosted_bindings_missing(
     *,
     hosted_runtime: bool,
     cognito_issuer: str = "",
+    cognito_client_id: str = "",
     bindings_configured: bool,
 ) -> bool:
     """Return True when a hosted runtime lacks its tenant or workspace binding."""
-    return (hosted_runtime or bool(cognito_issuer)) and not bindings_configured
+    return (
+        hosted_runtime_indicated(
+            hosted_runtime=hosted_runtime,
+            cognito_issuer=cognito_issuer,
+            cognito_client_id=cognito_client_id,
+        )
+        and not bindings_configured
+    )
 
 
 # =============================================================================
@@ -191,8 +234,9 @@ def hosted_bindings_missing(
 # allowed to combine: hosted mode grants the all-interface bind only when the
 # local identity bypass is off. hosted_runtime=true together with
 # allow_local_identity_bypass=true fails closed. This is defense-in-depth:
-# invoke_agent already ignores the bypass whenever HOSTED_RUNTIME is true
-# (ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME), so the JWT verifier
+# invoke_agent already ignores the bypass whenever the runtime shows any hosted
+# signal (see local_identity_bypass_active: the hosted flag or a Cognito
+# issuer or client ID binding), so the JWT verifier
 # runs on every request in hosted mode regardless of the bypass flag. Refusing
 # the combination at startup prevents a contradictory, drifted configuration
 # from taking effect silently rather than being the sole barrier to exposure.
@@ -209,10 +253,9 @@ class RuntimeBindError(RuntimeError):
 
     Specifically, when the hosted all-interface bind is requested while the
     local identity bypass is active. This is a defense-in-depth / config-drift
-    guard: ``invoke_agent`` already ignores the bypass whenever
-    ``HOSTED_RUNTIME`` is true (it computes
-    ``ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME``), so the per-request
-    JWT verifier runs regardless. Refusing this combination at startup keeps a
+    guard: ``invoke_agent`` already ignores the bypass whenever the runtime
+    shows any hosted signal (see ``local_identity_bypass_active``), so the
+    per-request JWT verifier runs regardless. Refusing this combination at startup keeps a
     contradictory configuration from silently taking effect rather than being
     the only thing standing between the bypass and an exposed backend.
     """
@@ -235,8 +278,8 @@ def resolve_runtime_host(
     - ``hosted_runtime=True`` combined with ``allow_local_identity_bypass=True``
       fails closed (raises ``RuntimeBindError``). This is defense-in-depth
       against config drift: ``invoke_agent`` already disregards the bypass while
-      hosted (``ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME``), so the
-      JWT verifier runs regardless. Refusing the contradictory combination at
+      hosted (see ``local_identity_bypass_active``), so the JWT verifier runs
+      regardless. Refusing the contradictory combination at
       startup keeps it from taking effect silently.
 
     Returns the host string to pass to ``app.run(host=...)``.
