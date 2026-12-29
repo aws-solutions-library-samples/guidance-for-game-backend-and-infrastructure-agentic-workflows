@@ -69,6 +69,7 @@ from config.settings import (
 from runtime_identity import RuntimeIdentityError, verify_cognito_runtime_identity
 from utils.logger import _REQUEST_ID_VAR, logger
 from utils.memory_identity import memory_session_id_for_runtime_session
+from utils.pii_placeholders import neutralize_identity_placeholders
 from utils.request_context import reset_request_context, set_request_context
 from utils.response_parser import ResponseParser
 from utils.runtime_instance import (
@@ -618,7 +619,14 @@ def invoke_agent(prompt, context=None):
         logger.info(f"✅ Orchestrator returned response")
         logger.info(f"   Response type: {type(response)}")
 
-        response_text = ResponseParser.parse(response)
+        # Every reply the orchestrator produces (its own prose, a composed
+        # specialist or cost answer, or a fail-closed notice) is returned here as
+        # one string. The output Guardrail has already masked it; replace its
+        # {USERNAME}, {EMAIL} and {PHONE} tokens with neutral wording so a masked
+        # name never reaches the user as a literal placeholder (#851). This runs
+        # after the content blocks are joined, so a token split across blocks is
+        # still rewritten. It never restores a masked value.
+        response_text = neutralize_identity_placeholders(ResponseParser.parse(response))
         logger.info(f"📤 Response processed: {len(response_text)} chars")
         logger.info("=" * 80)
         logger.info("✅ AGENTCORE INVOCATION COMPLETE")
