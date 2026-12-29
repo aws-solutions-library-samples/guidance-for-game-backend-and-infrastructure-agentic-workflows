@@ -18,7 +18,7 @@ echo "=========================================="
 # Check for deployment first
 echo -e "\n${BLUE}🔍 Checking test environment...${NC}"
 DEPLOYMENT_DETECTED=false
-if ./scripts/infrastructure/check-deployment.sh check > /dev/null 2>&1; then
+if ./scripts/infrastructure/check-deployment.sh check > /dev/null; then
     eval $(./scripts/infrastructure/check-deployment.sh urls)
     DEPLOYMENT_DETECTED=true
     echo -e "${GREEN}✅ Deployed stack detected${NC}"
@@ -29,7 +29,7 @@ if ./scripts/infrastructure/check-deployment.sh check > /dev/null 2>&1; then
     export AGENTCORE_RUNTIME_ARN="$RUNTIME_ARN"
     export FRONTEND_URL="$FRONTEND_URL"
 else
-    echo -e "${RED}❌ AI evals require deployed stack${NC}"
+    echo -e "${RED}❌ AI evals require deployed stack (checked Region ${AWS_REGION:-us-west-2})${NC}"
     echo -e "${BLUE}💡 Deploy with ./deploy-all.sh${NC}"
     exit 1
 fi

@@ -14,6 +14,18 @@ NC='\033[0m'
 
 AGENTCORE_CONFIG="${GBAW_AGENTCORE_CONFIG_FILE:-backend/.bedrock_agentcore.yaml}"
 
+# Same Region selection as scripts/deploy.sh and scripts/teardown.sh: an exported
+# AWS_REGION, otherwise us-west-2 (#890). AWS_DEFAULT_REGION and the profile's
+# Region are not read, because deploy.sh does not read them either.
+AWS_REGION="${AWS_REGION:-us-west-2}"
+REGION_PATTERN='^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$'
+if [[ ! "$AWS_REGION" =~ $REGION_PATTERN ]]; then
+    echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
+    exit 2
+fi
+# Every call below passes --region; the export also covers any call added later.
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
+
 # Resolve AWS profile from environment or ui/.env.local (same as backend settings.py)
 if [ -z "$AWS_PROFILE" ]; then
     ENV_LOCAL="ui/.env.local"
@@ -42,11 +54,26 @@ check_deployment() {
     # Verify runtime exists in AWS
     if ! aws bedrock-agentcore-control get-agent-runtime \
         --agent-runtime-id "$RUNTIME_ID" \
-        --region us-west-2 "${AWS_PROFILE_FLAG[@]}" >/dev/null 2>&1; then
+        --region "$AWS_REGION" "${AWS_PROFILE_FLAG[@]}" >/dev/null 2>&1; then
         return 1
     fi
 
     return 0
+}
+
+# Explain a missing deployment on stderr (#890). A runtime ARN in the local
+# AgentCore config that names another Region points at the Region to export;
+# otherwise the AWS call itself may have failed (profile, credentials, access).
+explain_missing_deployment() {
+    local config_region=""
+    if [ -f "$AGENTCORE_CONFIG" ]; then
+        config_region=$(yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' "$AGENTCORE_CONFIG" 2>/dev/null | cut -d: -f4)
+    fi
+    if [[ "$config_region" =~ $REGION_PATTERN ]] && [ "$config_region" != "$AWS_REGION" ]; then
+        echo "The AgentCore config was deployed to Region ${config_region}; export AWS_REGION=${config_region} and retry." >&2
+    else
+        echo "If the deployment is in Region ${AWS_REGION}, check AWS_PROFILE and credentials: the AWS call may have failed." >&2
+    fi
 }
 
 # Function to get deployment URLs
@@ -63,7 +90,7 @@ get_deployment_urls() {
     # Get frontend URL from CloudFormation
     FRONTEND_URL=$(aws cloudformation describe-stacks \
         --stack-name game-agent-frontend \
-        --region us-west-2 "${AWS_PROFILE_FLAG[@]}" \
+        --region "$AWS_REGION" "${AWS_PROFILE_FLAG[@]}" \
         --query 'Stacks[0].Outputs[?OutputKey==`ServiceUrl`].OutputValue' \
         --output text 2>/dev/null || echo "")
 
@@ -87,7 +114,8 @@ case "${1:-check}" in
             echo -e "${GREEN}✅ Deployment detected${NC}"
             exit 0
         else
-            echo -e "${RED}❌ No deployment found${NC}"
+            echo -e "${RED}❌ No deployment found in Region ${AWS_REGION}${NC}"
+            explain_missing_deployment
             exit 1
         fi
         ;;
@@ -96,6 +124,8 @@ case "${1:-check}" in
             get_deployment_urls
         else
             echo "DEPLOYED=false"
+            echo "No deployment found in Region ${AWS_REGION}" >&2
+            explain_missing_deployment
             exit 1
         fi
         ;;
@@ -108,8 +138,10 @@ case "${1:-check}" in
 
             echo -e "${BLUE}🌐 Frontend: $FRONTEND_URL${NC}"
             echo -e "${BLUE}🤖 Runtime: $RUNTIME_ID${NC}"
+            echo -e "${BLUE}🌍 Region: $AWS_REGION${NC}"
         else
-            echo -e "${RED}❌ Stack Status: NOT DEPLOYED${NC}"
+            echo -e "${RED}❌ Stack Status: NOT DEPLOYED in Region ${AWS_REGION}${NC}"
+            explain_missing_deployment
             echo -e "${YELLOW}💡 Run ./deploy-all.sh to deploy${NC}"
         fi
         ;;

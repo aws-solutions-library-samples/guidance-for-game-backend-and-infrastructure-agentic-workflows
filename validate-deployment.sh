@@ -6,9 +6,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_NAME="game-agent"
 
-# Default region (script uses `set -u`, so a bare $AWS_REGION would abort). Honor
-# an exported AWS_REGION, else the profile's configured region, else us-west-2.
-AWS_REGION="${AWS_REGION:-$(aws configure get region 2>/dev/null || echo us-west-2)}"
+# Same Region selection as scripts/deploy.sh and scripts/teardown.sh: an exported
+# AWS_REGION, otherwise us-west-2 (#890). The profile's configured Region is not
+# read, because deploy.sh ignores it; reading it here validated a Region the
+# deployment never used. The default also keeps `set -u` from aborting.
+AWS_REGION="${AWS_REGION:-us-west-2}"
+if [[ ! "$AWS_REGION" =~ ^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$ ]]; then
+    echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
+    exit 2
+fi
+# Export the Region for every AWS call, including the ones without --region. The
+# AWS CLI reads AWS_DEFAULT_REGION (and AWS CLI v2 also AWS_REGION) before the
+# profile's Region, so this keeps the profile or an exported AWS_DEFAULT_REGION
+# from sending some checks to another Region.
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 # Resolve AWS profile from environment or ui/.env.local (matches scripts/deploy.sh).
 # An explicitly set AWS_PROFILE always wins; otherwise fall back to ui/.env.local.
@@ -53,6 +64,7 @@ warn_check() {
 
 echo "============================================"
 echo "  Game Agent - Deployment Validation"
+echo "  Region: ${AWS_REGION}"
 echo "============================================"
 echo ""
 
@@ -83,7 +95,7 @@ if [ -f backend/.bedrock_agentcore.yaml ]; then
     fi
 else
     echo -e "  ${RED}FAIL${NC} .bedrock_agentcore.yaml not found"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 echo ""
 
@@ -133,7 +145,7 @@ echo ""
 
 # --- Frontend (ECS Express) ---
 echo "Frontend (ECS Express):"
-FRONTEND_URL=$(aws cloudformation describe-stacks --stack-name "${PROJECT_NAME}-frontend" --region $AWS_REGION --query 'Stacks[0].Outputs[?OutputKey==`ServiceUrl`].OutputValue' --output text 2>/dev/null || echo "")
+FRONTEND_URL=$(aws cloudformation describe-stacks --stack-name "${PROJECT_NAME}-frontend" --region "$AWS_REGION" --query 'Stacks[0].Outputs[?OutputKey==`ServiceUrl`].OutputValue' --output text 2>/dev/null || echo "")
 if [ -n "$FRONTEND_URL" ] && [ "$FRONTEND_URL" != "None" ]; then
     check "ECS Express service exists" test -n "$FRONTEND_URL"
     # ServiceUrl may be a bare host or already include https:// (#641); use one scheme.
@@ -143,7 +155,7 @@ if [ -n "$FRONTEND_URL" ] && [ "$FRONTEND_URL" != "None" ]; then
     warn_check "Health endpoint" curl -sf "${FRONTEND_URL}/api/health"
 else
     echo -e "  ${RED}FAIL${NC} ECS Express frontend service not found"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 echo ""
 
@@ -161,7 +173,7 @@ if [ -f backend/.env.local ]; then
     done
 else
     echo -e "  ${YELLOW}WARN${NC} backend/.env.local not found (KB IDs not configured)"
-    ((WARN++))
+    WARN=$((WARN + 1))
 fi
 echo ""
 
@@ -172,7 +184,7 @@ if [ -n "$USER_POOL_ID" ]; then
     check "User Pool exists (${USER_POOL_ID})" aws cognito-idp describe-user-pool --user-pool-id "$USER_POOL_ID" --query "UserPool.Status" --output text
 else
     echo -e "  ${RED}FAIL${NC} User Pool not found"
-    ((FAIL++))
+    FAIL=$((FAIL + 1))
 fi
 echo ""
 
@@ -183,7 +195,7 @@ if [ -n "$GUARDRAIL_ID" ]; then
     check "Guardrail exists (${GUARDRAIL_ID})" aws bedrock get-guardrail --guardrail-identifier "$GUARDRAIL_ID" --query "status" --output text
 else
     echo -e "  ${YELLOW}WARN${NC} Guardrail not found"
-    ((WARN++))
+    WARN=$((WARN + 1))
 fi
 echo ""
 
@@ -193,5 +205,6 @@ echo -e "  Results: ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}, ${YE
 echo "============================================"
 
 if [ "$FAIL" -gt 0 ]; then
+    echo "Checks ran in Region ${AWS_REGION}. If you deployed elsewhere, export that AWS_REGION and retry." >&2
     exit 1
 fi
