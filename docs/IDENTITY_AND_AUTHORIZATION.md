@@ -67,8 +67,9 @@ the group gate (`handler` in `ui/src/pages/api/copilot/chat.ts`).
 
 The adapter forwards the verified access token to AgentCore only in the
 `Authorization: Bearer` header. The request body still carries a
-`user_context` object for presentation and local development; the hosted
-runtime does not take authority from it.
+`user_context` object for presentation and local development. In hosted mode
+it also includes copies of the principal fields, which the hosted runtime
+ignores; the runtime does not take authority from it.
 
 ## Runtime Verification
 
@@ -90,7 +91,11 @@ which:
 - requires `token_use=access` and `client_id` equal to
   `GBAW_COGNITO_CLIENT_ID`. It does not check `aud`, because Cognito access
   tokens carry the application client in `client_id`; and
-- rejects a malformed `sub` and malformed `cognito:groups` or `scope` values.
+- rejects a malformed `sub`, and list entries in `cognito:groups` or `scope`
+  that are not strings, are empty, are duplicated, or are longer than 256
+  characters. A value of any other type is treated as empty, and a string
+  value is split on whitespace. The frontend accepts only an array for
+  `cognito:groups`.
 
 The runtime then requires the verified groups to contain `admin` or `users`,
 the same gate as the frontend. A verification failure or a missing group
@@ -108,6 +113,14 @@ request context from the token and the deployment bindings:
 | `scopes` | Verified `scope` |
 | `tenant` | `GBAW_TENANT_ID` |
 | `workspace` | `GBAW_WORKSPACE_ID` |
+
+When `GBAW_TENANT_ID` or `GBAW_WORKSPACE_ID` is unset, the runtime uses
+`default-tenant` and `default-workspace` (`backend/src/config/settings.py`),
+and `scripts/deploy.sh` passes the bindings only when it resolves them. The
+frontend behaves differently: it returns `503` when its bindings are missing.
+
+The frontend can also bind an expected audience through
+`GBAW_COGNITO_AUDIENCE`. The runtime does not receive or enforce that value.
 
 `validate_user_context` (`backend/src/utils/security.py`) still allowlists and
 bounds the body's `user_context` keys, but in hosted mode those values supply
@@ -139,11 +152,14 @@ environment.
 (`verifyAccessToken` in `ui/src/pages/api/copilot/chat.ts`). `NODE_ENV` alone
 is not enough, because a hosted preview build can also be non-production.
 Under the bypass there is no trusted principal, so the group gate does not
-apply and no authority context is forwarded.
+apply and no groups, tenant, or workspace are forwarded. The adapter still
+sends a `user_id` taken from the caller's local identity.
 
 **Runtime.** `invoke_agent` skips `verify_cognito_runtime_identity` only when
 `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true` and `GBAW_HOSTED_RUNTIME` is not
-`true` (`ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME`). Both flags are
+`true` (`ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME`). These two
+environment flags are the only guard on the runtime bypass, and both
+deployment environment builders set `GBAW_HOSTED_RUNTIME=true`. Both flags are
 read in `backend/src/config/settings.py` and default to `false`.
 `scripts/dev/start.sh` sets the bypass and forces `GBAW_HOSTED_RUNTIME=false`;
 both deployment environment builders set `GBAW_HOSTED_RUNTIME=true`
