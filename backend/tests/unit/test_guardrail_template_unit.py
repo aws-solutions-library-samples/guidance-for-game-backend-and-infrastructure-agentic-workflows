@@ -18,7 +18,9 @@ of the scope-topic change, fails here.
 """
 
 # Standard library
+import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -297,6 +299,22 @@ def test_anonymized_entities_are_output_only():
     for entity in ("pii:EMAIL", "pii:PHONE", "pii:IP_ADDRESS", "regex:AWS Account ID", "regex:Internal Hostnames"):
         assert ("INPUT", entity) in sides and ("OUTPUT", entity) in sides, entity
     assert ("OUTPUT", "pii:USERNAME") in sides
+
+
+def test_private_cidr_output_row_expects_anonymization():
+    """#846: the fixture must expect anonymize for this RFC 1918 CIDR, not a pass.
+
+    ``is_private`` also covers documentation, loopback and link-local ranges, so the
+    check is against the RFC 1918 blocks explicitly. The shared anonymize-row test
+    covers the source, entity and policy fields.
+    """
+    row = next((r for r in _corpus()["rows"] if r["id"] == "out-ip-private"), None)
+    assert row is not None, "out-ip-private row missing"
+    assert "10.0.0.0/16" in row["text"]
+    rfc1918 = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    networks = [ipaddress.ip_network(n, strict=False) for n in re.findall(r"\d+\.\d+\.\d+\.\d+/\d+", row["text"])]
+    assert networks and all(any(n.subnet_of(block) for block in rfc1918) for n in networks), networks
+    assert _row_effects(row) == ["anonymize"]
 
 
 def test_each_credential_type_has_its_own_output_row():
