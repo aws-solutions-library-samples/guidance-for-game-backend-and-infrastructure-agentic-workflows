@@ -371,3 +371,61 @@ class TestDeploymentSelectorsDoNotBypassIdentity:
         source = ps_path.read_text(encoding="utf-8")
         assert "GBAW_HOSTED_RUNTIME=true" in source
         assert "GBAW_ALLOW_LOCAL_IDENTITY_BYPASS" not in source
+
+
+class TestHostedIndicators:
+    """The local identity bypass is refused when the runtime shows hosted signs."""
+
+    @pytest.mark.parametrize(
+        ("hosted", "allow", "issuer", "expected"),
+        [
+            (False, True, "", True),
+            (False, False, "", False),
+            (True, True, "", False),
+            (False, True, "https://issuer.example.test/pool", False),
+            (True, True, "https://issuer.example.test/pool", False),
+        ],
+    )
+    def test_local_identity_bypass_active(self, hosted, allow, issuer, expected):
+        # Local modules
+        from config.settings import local_identity_bypass_active
+
+        assert (
+            local_identity_bypass_active(
+                hosted_runtime=hosted, allow_local_identity_bypass=allow, cognito_issuer=issuer
+            )
+            is expected
+        )
+
+    @pytest.mark.parametrize(
+        ("hosted", "issuer", "configured", "expected"),
+        [
+            (False, "", False, False),
+            (True, "", False, True),
+            (True, "", True, False),
+            (False, "https://issuer.example.test/pool", False, True),
+            (False, "https://issuer.example.test/pool", True, False),
+        ],
+    )
+    def test_hosted_bindings_missing(self, hosted, issuer, configured, expected):
+        # Local modules
+        from config.settings import hosted_bindings_missing
+
+        assert (
+            hosted_bindings_missing(hosted_runtime=hosted, cognito_issuer=issuer, bindings_configured=configured)
+            is expected
+        )
+
+    def test_settings_derive_bindings_from_raw_environment(self, monkeypatch):
+        monkeypatch.setenv("GBAW_TENANT_ID", "tenant-1")
+        monkeypatch.setenv("GBAW_WORKSPACE_ID", " ")
+        # Local modules
+        import config.settings as settings
+
+        reloaded = importlib.reload(settings)
+        try:
+            assert reloaded.DEPLOYMENT_BINDINGS_CONFIGURED is False
+            assert reloaded.DEPLOYMENT_WORKSPACE_ID == "default-workspace"
+        finally:
+            monkeypatch.undo()
+            importlib.reload(settings)

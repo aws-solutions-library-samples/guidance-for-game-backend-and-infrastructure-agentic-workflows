@@ -57,6 +57,7 @@ from config.settings import (
     COGNITO_ISSUER,
     COST_SNAPSHOT_STORE_REQUIRED,
     COST_SNAPSHOT_TABLE_NAME,
+    DEPLOYMENT_BINDINGS_CONFIGURED,
     DEPLOYMENT_TENANT_ID,
     DEPLOYMENT_WORKSPACE_ID,
     HOSTED_RUNTIME,
@@ -64,6 +65,8 @@ from config.settings import (
     RATE_LIMIT_WINDOW_SECONDS,
     RUNTIME_PORT,
     USE_BEDROCK_SESSIONS,
+    hosted_bindings_missing,
+    local_identity_bypass_active,
     resolve_runtime_host,
 )
 from runtime_identity import RuntimeIdentityError, verify_cognito_runtime_identity
@@ -463,7 +466,18 @@ def invoke_agent(prompt, context=None):
             return "I'm sorry, but your request could not be processed due to security restrictions."
 
         shared_report_mode = COST_SNAPSHOT_STORE_REQUIRED or bool(COST_SNAPSHOT_TABLE_NAME)
-        local_identity_bypass = ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME
+        if hosted_bindings_missing(
+            hosted_runtime=HOSTED_RUNTIME,
+            cognito_issuer=COGNITO_ISSUER,
+            bindings_configured=DEPLOYMENT_BINDINGS_CONFIGURED,
+        ):
+            logger.error("❌ Hosted runtime is missing its tenant or workspace binding; refusing request")
+            return "I'm sorry, but the runtime is not configured correctly. Please contact support."
+        local_identity_bypass = local_identity_bypass_active(
+            hosted_runtime=HOSTED_RUNTIME,
+            allow_local_identity_bypass=ALLOW_LOCAL_IDENTITY_BYPASS,
+            cognito_issuer=COGNITO_ISSUER,
+        )
         if not local_identity_bypass:
             try:
                 verified_runtime_identity = verify_cognito_runtime_identity(
@@ -674,7 +688,11 @@ def run_server():
     # runs per request, so an unauthenticated curl would be rejected; we must
     # not print one, and we must never advertise the bind host in a URL when it
     # is 0.0.0.0 (that is a bind wildcard, not a reachable address).
-    local_dev_backend = (not HOSTED_RUNTIME) and ALLOW_LOCAL_IDENTITY_BYPASS
+    local_dev_backend = local_identity_bypass_active(
+        hosted_runtime=HOSTED_RUNTIME,
+        allow_local_identity_bypass=ALLOW_LOCAL_IDENTITY_BYPASS,
+        cognito_issuer=COGNITO_ISSUER,
+    )
     if local_dev_backend:
         logger.info(f"🌐 Listening on: http://{host}:{RUNTIME_PORT}")
         logger.info(

@@ -142,6 +142,34 @@ COGNITO_ISSUER = os.getenv("GBAW_COGNITO_ISSUER", "").strip().rstrip("/")
 COGNITO_CLIENT_ID = os.getenv("GBAW_COGNITO_CLIENT_ID", "").strip()
 HOSTED_RUNTIME = os.getenv("GBAW_HOSTED_RUNTIME", "false").lower() == "true"
 ALLOW_LOCAL_IDENTITY_BYPASS = os.getenv("GBAW_ALLOW_LOCAL_IDENTITY_BYPASS", "false").lower() == "true"
+# The deployment builders set GBAW_HOSTED_RUNTIME=true and the Cognito issuer
+# binding together. Either one marks the runtime as hosted for identity decisions.
+HOSTED_RUNTIME_INDICATED = HOSTED_RUNTIME or bool(COGNITO_ISSUER)
+# Raw (no default) bindings: the defaults above are for local runs only.
+DEPLOYMENT_BINDINGS_CONFIGURED = bool(
+    os.getenv("GBAW_TENANT_ID", "").strip() and os.getenv("GBAW_WORKSPACE_ID", "").strip()
+)
+
+
+def local_identity_bypass_active(
+    *,
+    hosted_runtime: bool,
+    allow_local_identity_bypass: bool,
+    cognito_issuer: str = "",
+) -> bool:
+    """Return True only for a local runtime that shows no sign of being hosted."""
+    return bool(allow_local_identity_bypass) and not hosted_runtime and not cognito_issuer
+
+
+def hosted_bindings_missing(
+    *,
+    hosted_runtime: bool,
+    cognito_issuer: str = "",
+    bindings_configured: bool,
+) -> bool:
+    """Return True when a hosted runtime lacks its tenant or workspace binding."""
+    return (hosted_runtime or bool(cognito_issuer)) and not bindings_configured
+
 
 # =============================================================================
 # RUNTIME LISTENER BIND (#470)

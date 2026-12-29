@@ -100,3 +100,53 @@ def test_body_identity_is_not_an_input_to_jwt_verification():
 
     assert identity.subject_id == "trusted-subject"
     assert not hasattr(identity, "body_user_id")
+
+
+def _invoke_with(monkeypatch, **overrides):
+    # Standard library
+    from unittest.mock import patch as _patch
+
+    with _patch("boto3.client") as boto_client:
+        boto_client.return_value.get_caller_identity.return_value = {"Account": "123456789012"}
+        # Local modules
+        import agentcore_main
+
+    defaults = {
+        "_CREDENTIALS_OK": True,
+        "ALLOW_LOCAL_IDENTITY_BYPASS": True,
+        "HOSTED_RUNTIME": False,
+        "COGNITO_ISSUER": "",
+        "DEPLOYMENT_BINDINGS_CONFIGURED": True,
+        "COST_SNAPSHOT_STORE_REQUIRED": False,
+        "COST_SNAPSHOT_TABLE_NAME": None,
+    }
+    defaults.update(overrides)
+    for name, value in defaults.items():
+        monkeypatch.setattr(agentcore_main, name, value, raising=False)
+    calls: list[object] = []
+    monkeypatch.setattr(agentcore_main, "run_orchestrator", lambda *a, **k: calls.append(1) or "ok", raising=False)
+    result = agentcore_main.invoke_agent({"prompt": "hello", "user_context": {"user_id": "u-1", "session_id": "s-1"}})
+    return result, calls
+
+
+def test_local_bypass_still_works_without_hosted_signals(monkeypatch):
+    result, calls = _invoke_with(monkeypatch)
+    assert result == "ok"
+    assert calls
+
+
+def test_bypass_is_refused_when_issuer_binding_is_present(monkeypatch):
+    result, calls = _invoke_with(monkeypatch, COGNITO_ISSUER=ISSUER)
+    assert result != "ok"
+    assert not calls
+
+
+def test_hosted_runtime_without_bindings_fails_closed(monkeypatch):
+    result, calls = _invoke_with(
+        monkeypatch,
+        HOSTED_RUNTIME=True,
+        ALLOW_LOCAL_IDENTITY_BYPASS=False,
+        DEPLOYMENT_BINDINGS_CONFIGURED=False,
+    )
+    assert "not configured correctly" in result
+    assert not calls
