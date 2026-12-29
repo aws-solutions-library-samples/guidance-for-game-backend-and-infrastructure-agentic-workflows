@@ -114,7 +114,9 @@ class ReleaseSequenceTest(unittest.TestCase):
         }
         types: set[str] = set()
         for template in _TEMPLATES_DIR.glob("*.yaml"):
-            types.update(re.findall(r"Type:\s*['\"]?(AWS::[A-Za-z0-9]+::[A-Za-z0-9]+)", template.read_text(encoding="utf-8")))
+            types.update(
+                re.findall(r"Type:\s*['\"]?(AWS::[A-Za-z0-9]+::[A-Za-z0-9]+)", template.read_text(encoding="utf-8"))
+            )
         self.assertTrue(types)
         self.assertEqual(sorted(types - covered.keys()), [], "add the new resource types to the step 6 inventory list")
         for wording in set(covered.values()):
