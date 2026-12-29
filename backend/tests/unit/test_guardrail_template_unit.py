@@ -302,15 +302,19 @@ def test_anonymized_entities_are_output_only():
 
 
 def test_private_cidr_output_row_expects_anonymization():
-    """#846: the deployed guardrail masks private ranges, so the row must not expect a pass."""
+    """#846: the fixture must expect anonymize for this RFC 1918 CIDR, not a pass.
+
+    ``is_private`` also covers documentation, loopback and link-local ranges, so the
+    check is against the RFC 1918 blocks explicitly. The shared anonymize-row test
+    covers the source, entity and policy fields.
+    """
     row = next((r for r in _corpus()["rows"] if r["id"] == "out-ip-private"), None)
     assert row is not None, "out-ip-private row missing"
-    networks = re.findall(r"\d+\.\d+\.\d+\.\d+/\d+", row["text"])
-    assert networks and all(ipaddress.ip_network(n).is_private for n in networks), networks
-    assert row["source"] == "OUTPUT"
-    assert row["entity"] == "pii:IP_ADDRESS"
+    assert "10.0.0.0/16" in row["text"]
+    rfc1918 = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    networks = [ipaddress.ip_network(n, strict=False) for n in re.findall(r"\d+\.\d+\.\d+\.\d+/\d+", row["text"])]
+    assert networks and all(any(n.subnet_of(block) for block in rfc1918) for n in networks), networks
     assert _row_effects(row) == ["anonymize"]
-    assert "pii:IP_ADDRESS" in row["policies"]
 
 
 def test_each_credential_type_has_its_own_output_row():
