@@ -50,8 +50,11 @@ publishing `v0.1.0` taught us.
 
 1. **Plan the approver.** Publishing needs a second maintainer. The `release`
    environment prevents self-review, so the maintainer who dispatches the
-   workflow cannot approve its publish job. Name the approving maintainer on the
-   tracking issue before the freeze starts.
+   workflow cannot approve its publish job. That holds only while
+   administrators cannot bypass the environment's protection rule, which the
+   workflow cannot read: confirm it by hand (see "Before-first-run checklist")
+   and record the result on the tracking issue. Name the approving maintainer
+   on the tracking issue before the freeze starts.
 2. **Freeze `main`.** The freeze criterion is that **no other pull request
    merges into `main` during the freeze**. It is not that every open pull
    request is merged or closed. List the pull requests that stay open on the
@@ -59,10 +62,15 @@ publishing `v0.1.0` taught us.
    HEAD, and checks that again just before it writes the tag, so any merge
    during the freeze invalidates the evidence.
 3. **Check open P0 and P1 issues.** The `p0_p1_closed_or_waived` gate covers
-   every open P0 and P1 issue **except the release's own tracking issues** (the
-   release tracking issue and the issue that holds the evidence comment), which
-   can close only when the release is published. Close or waive every other one;
-   a waiver names its public issue in `waivers`.
+   every open P0 and P1 issue **except the release's own tracking issues**,
+   which can close only when the release is published. A release tracking issue
+   is one that the parent release issue names as a tracking issue for this
+   release before the freeze starts; the evidence comment must be posted on
+   one of them. No other issue is exempt, including an open P0 or P1 issue
+   that holds an evidence comment. Close or waive every other one; a waiver
+   names its public issue in `waivers`. List the exempted tracking issues in the
+   evidence comment's prose. No code enforces this exception; it is part of the
+   maintainer's attestation.
 4. **Merge the release-notes pull request.** Its merge commit is the release
    commit: the workflow requires `docs/releases/<tag>.md` at the dispatched
    commit, and that commit must equal `main` HEAD. The notes therefore **cannot
@@ -73,27 +81,47 @@ publishing `v0.1.0` taught us.
    **latest** non-skipped run of each required check on that commit (see
    "Required checks"), so a push run that is still in progress fails validation
    even when the merge-queue run on the same commit already passed. Wait until
-   the push run completes successfully before the preflight or any dispatch.
+   the push run completes successfully before any dispatch, dry or not.
 6. **Take an account inventory, then deploy and validate.** Before deploying,
-   record an inventory of the validation account in the deployment Region: at
-   least the `game-agent-*` CloudFormation stacks, AgentCore runtimes and
-   memories, Bedrock Knowledge Bases, S3 buckets, ECR repositories and
-   CloudWatch log groups. Then deploy the exact release commit to an isolated
-   non-production account with `scripts/deploy.sh` and run every gate in
-   "Evidence comment format".
+   record an inventory of the validation account. In the deployment Region,
+   cover every resource category the templates in
+   `infrastructure/cloudformation/` and the deploy scripts create:
+   - the `game-agent-*` CloudFormation stacks;
+   - AgentCore runtimes and memories, and the CodeBuild projects that
+     `agentcore launch` creates;
+   - Bedrock Knowledge Bases and their data sources, Guardrails, and managed
+     prompts;
+   - S3 buckets (including the retained access-logs bucket and the AgentCore
+     source bucket), and S3 Vectors vector buckets and indexes, which are a
+     separate API from S3;
+   - ECR repositories, the ECS Express service, the Cognito user pool, the
+     DynamoDB table, the WAF web ACL, the CloudTrail trail, the SNS topic, and
+     KMS keys and aliases;
+   - CloudWatch log groups and alarms.
+
+   IAM is global, so a Region-scoped inventory misses it: also list the
+   `game-agent-*` IAM roles separately. Keep inventories off public issues and
+   comments, because they hold account IDs and ARNs; keep them in a private
+   location and record only the result and the Region in public. Then deploy
+   the exact release commit to an isolated non-production account with
+   `scripts/deploy.sh` and run every gate in "Evidence comment format".
 7. **Tear down and verify the account (required).** Before the evidence comment
    is posted, tear the validation deployment down **in its deployment Region**
    with the documented teardown path (`./teardown-all.sh` with `AWS_REGION` set
    to the deployment Region, or `Remove-GameAgent -Region <region>`; see the
    Teardown section of [`docs/DEPLOYMENT_GUIDE.md`](DEPLOYMENT_GUIDE.md)). Then
-   take the inventory again and compare it with the one from step 6. **The
-   inventory comparison is the pass condition, not the teardown script's exit
-   status or summary.** Every resource the deployment added must be gone,
-   except resources teardown is documented to preserve (account-wide
-   observability settings) and known leftovers that have an open public issue.
-   Delete known leftovers by hand and name their issues in the evidence
-   comment. `v0.1.0` skipped this step before publishing; the teardown run after
-   publication found
+   take the inventory again, including the global IAM role check, and compare
+   it with the one from step 6. **The inventory comparison is the pass
+   condition, not the teardown script's exit status or summary.** Every
+   resource the deployment added must be gone. A KMS key in `PendingDeletion`
+   counts as removed, because KMS deletes a key only after its waiting period.
+   Delete any known leftover (a resource teardown misses that has an open
+   public issue) by hand, verify that it is gone, and name its issue in the
+   evidence comment. Only two account-wide items may remain: the account-wide
+   observability settings that teardown is documented to preserve, and the
+   AWS-managed `AWSServiceRoleForECS` service-linked role, which the deployment
+   creates only when the account lacks it and which other ECS workloads share. `v0.1.0` skipped this step before publishing; the teardown run
+   after publication found
    [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854),
    a partial teardown that reported success outside the profile's default
    Region.
@@ -102,14 +130,43 @@ publishing `v0.1.0` taught us.
    teardown and account-verification result in the comment's prose outside the
    ` ```json ` block. Teardown is a required checklist item rather than a
    schema gate: `gbaw.release-evidence.v1` rejects unknown keys, so a schema
-   gate would need a new schema version.
+   gate would need a new schema version. **Accepted risk:** the teardown
+   attestation is evidence prose that the manifest digest does not bind. The
+   evidence digest in `release-manifest.json` covers only the ` ```json `
+   block, so the prose can be edited or removed after validation without
+   failing the publish-time recheck, and the published manifest does not show
+   that teardown happened. A versioned evidence schema with a teardown gate is
+   the planned follow-up.
 9. **Dry run, then publish.** Dispatch with `dry_run: true`, inspect the
-   artifacts, then dispatch with `dry_run: false`. The maintainer from step 1
-   approves the publish job.
-10. **Verify the published release.** `gh release verify <tag>` checks the
-    release's attestation, and `gh release verify-asset <tag> <file>` checks a
-    downloaded asset against it. GitHub creates that attestation only for an
-    immutable release (see "Build provenance and attestation").
+   artifacts, then dispatch with `dry_run: false`. Before approving the publish
+   job, the maintainer from step 1 reviews the evidence comment, the teardown
+   and account-verification result, and the dry-run artifacts, and records that
+   review on the tracking issue. Then that maintainer approves the publish job.
+10. **Verify the published release.** Pin the repository with `-R`, so a clone
+    of a fork does not verify the fork, and check every asset. Set `TAG` to the
+    published tag:
+
+    ```bash
+    REPO=aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows
+    TAG=v0.0.0   # replace with the published tag
+    gh release verify "$TAG" -R "$REPO"
+    gh release download "$TAG" -R "$REPO" -D release-check
+    cd release-check
+    sha256sum -c SHA256SUMS
+    for f in release-manifest.json backend-sbom.spdx.json frontend-sbom.spdx.json SHA256SUMS; do
+        gh release verify-asset "$TAG" "$f" -R "$REPO"
+    done
+    python3 -c 'import json; m = json.load(open("release-manifest.json")); print(m["tag"], m["commit"])'
+    ```
+
+    `gh release verify` checks the release's attestation, and
+    `gh release verify-asset` checks each downloaded asset against it. GitHub
+    creates that attestation only for an immutable release (see "Build
+    provenance and attestation"). Confirm that the manifest's `tag` is the
+    published tag and its `commit` is the release commit, and that
+    `refs/tags/<tag>` resolves through its annotated tag object to that commit
+    (step 2 of "Manual recovery"). If any check fails, follow "A read-back
+    failed after publication".
 
 ## Dispatch inputs
 
@@ -159,9 +216,11 @@ rejected. The comment is run through the repository public-content scanner, the
 match the comment's issue, and the comment author must have **write permission
 or higher** on this repository (not merely be an org member or read-only
 collaborator). These gates correspond to the release gate in the parent release
-issue. Teardown and account verification (step 7 of "Release sequence") is also
-required before the comment is posted; it is recorded in the comment's prose,
-not in the schema.
+issue. Teardown and account verification (the "Tear down and verify the
+account" step of "Release sequence") is also required before the comment is
+posted; it is recorded in the comment's prose, not in the schema, so the
+manifest's evidence digest does not bind it (an accepted risk; see the "Post
+the evidence comment" step).
 
 ## Required checks
 
