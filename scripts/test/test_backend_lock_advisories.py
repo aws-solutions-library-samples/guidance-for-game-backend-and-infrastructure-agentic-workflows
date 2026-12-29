@@ -31,6 +31,7 @@ MINIMUM_PATCHED = {
         "GHSA-cggf-277g-3q54, GHSA-x3rh-gjgm-fmqc",
         True,
     ),
+    "docutils": ((0, 23, 1), "GHSA-c3cf-rq9c-2hg9", True),
     "black": ((26, 10, 1), "GHSA-cg8m-r9f2-5wm2", False),
     "filelock": ((4, 2, 1), "GHSA-v4x8-3wr5-3wq8", False),
     "fastmcp": ((3, 4, 10), "GHSA-7xgj-8392-5q4r", True),
@@ -94,6 +95,45 @@ class BackendLockAdvisoryTests(unittest.TestCase):
             match.groups()
             for match in re.finditer(r"^([A-Za-z0-9_.-]+)==(\S+)", REQUIREMENTS.read_text(encoding="utf-8"), re.M)
         )
+
+    def test_docutils_pin_requires_the_uv_override(self) -> None:
+        # awscli declares docutils<=0.19, so the exported pin only installs where uv reads the override.
+        pyproject = tomllib.loads((PROJECT_ROOT / "backend" / "pyproject.toml").read_text(encoding="utf-8"))
+        overrides = pyproject.get("tool", {}).get("uv", {}).get("override-dependencies", [])
+        pin = self.pins.get("docutils")
+        if pin is not None and _version_tuple(pin) > (0, 19):
+            docutils_overrides = [item for item in overrides if re.match(r"docutils\s*[<>=!~]", item)]
+            self.assertTrue(
+                docutils_overrides,
+                "requirements.txt pins docutils above 0.19 but backend/pyproject.toml has no "
+                "[tool.uv] override-dependencies entry for docutils; awscli's pin would make the export uninstallable",
+            )
+            for item in docutils_overrides:
+                lower = re.search(r">=\s*([0-9.]+)", item)
+                self.assertIsNotNone(lower, f"docutils override {item!r} needs a >= lower bound")
+                assert lower is not None
+                self.assertGreaterEqual(
+                    _version_tuple(lower.group(1)),
+                    MINIMUM_PATCHED["docutils"][0],
+                    f"docutils override {item!r} allows a release older than the first patched version",
+                )
+                self.assertRegex(item, r"<\s*[0-9]", f"docutils override {item!r} needs an upper bound")
+
+    def test_deploy_scripts_force_direct_code_deploy_for_the_uv_override(self) -> None:
+        # Container mode installs requirements.txt without backend/pyproject.toml, so the
+        # docutils override would be ignored and the install would fail in CodeBuild.
+        scripts = {
+            "scripts/deploy.sh": (r"command -v zip\b",),
+            "scripts/powershell/Public/Deploy-GameAgent.ps1": (r"Get-Command zip\b",),
+        }
+        for relative, zip_checks in scripts.items():
+            text = (PROJECT_ROOT / relative).read_text(encoding="utf-8")
+            configure_calls = re.findall(r"agentcore configure\b(.*?)--non-interactive", text, re.S)
+            self.assertTrue(configure_calls, f"{relative}: no agentcore configure call found")
+            for call in configure_calls:
+                self.assertIn("--deployment-type direct_code_deploy", call, f"{relative}: configure must pin the mode")
+            for pattern in zip_checks:
+                self.assertRegex(text, pattern, f"{relative}: zip prerequisite check missing")
 
     def test_lock_keeps_the_current_format_revision(self) -> None:
         self.assertGreaterEqual(

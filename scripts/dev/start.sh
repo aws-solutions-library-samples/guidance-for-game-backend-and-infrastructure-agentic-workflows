@@ -122,7 +122,7 @@ start_frontend() {
 
     # Check Node.js
     if ! command -v node &> /dev/null; then
-        echo -e "${RED}❌ Node.js not found. Please install Node.js 18+${NC}"
+        echo -e "${RED}❌ Node.js not found. Please install Node.js 24.x (minimum 20.19 or 22.12)${NC}"
         return 1
     fi
 

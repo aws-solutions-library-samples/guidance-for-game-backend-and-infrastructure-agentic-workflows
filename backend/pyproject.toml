@@ -96,6 +96,15 @@ dev = [
     "mypy>=2.4.0",
 ]
 
+[tool.uv]
+# awscli (via awslabs.aws-api-mcp-server) pins docutils<=0.19, which carries
+# GHSA-c3cf-rq9c-2hg9. awscli imports docutils at startup and uses it to render
+# `aws help`; the MCP server's help tool and parser were verified with 0.23.x.
+# The upper bound keeps upgrades inside the tested series; widen it deliberately.
+# The override only applies where uv reads this file, so the deploy scripts force
+# AgentCore direct_code_deploy. Remove once awscli lifts the pin.
+override-dependencies = ["docutils>=0.23.1,<0.24"]
+
 [tool.black]
 line-length = 120
 target-version = ['py313']

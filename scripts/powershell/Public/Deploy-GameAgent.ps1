@@ -161,6 +161,13 @@ function Deploy-GameAgent {
             throw "$cmd not found. Install it before running Deploy-GameAgent."
         }
     }
+    # The AgentCore starter toolkit only accepts direct_code_deploy when `zip` is on
+    # PATH; configure requests it explicitly, so check before any stack is deployed.
+    # Container mode would install requirements.txt without backend/pyproject.toml
+    # and miss its [tool.uv] docutils override.
+    if (-not (Get-Command zip -ErrorAction SilentlyContinue)) {
+        throw 'zip not found. Install a zip command on PATH (for example: winget install GnuWin32.Zip, brew install zip, or sudo apt-get install -y zip) before running Deploy-GameAgent.'
+    }
     if (-not (Get-Command jq -ErrorAction SilentlyContinue)) {
         Write-GameAgentStatus 'jq not found, attempting install...' -Type Warning
         if ($IsMacOS -and (Get-Command brew -ErrorAction SilentlyContinue)) {
@@ -526,6 +533,7 @@ function Deploy-GameAgent {
             --requirements-file requirements.txt `
             --authorizer-config $agentCoreAuthorizerConfig `
             --request-header-allowlist Authorization `
+            --deployment-type direct_code_deploy `
             --non-interactive
         if ($LASTEXITCODE -ne 0) { throw "agentcore configure failed (exit code $LASTEXITCODE)" }
 
@@ -541,6 +549,8 @@ function Deploy-GameAgent {
             # Logs settings the AgentCore starter toolkit would change during this
             # launch, and honor the fail-closed stop switch before launching.
             Assert-GameAgentTransactionSearchPreflight -Region $Region -ProfileArgs $profileArgs -StopOnAccountObservabilityChange:$StopOnAccountObservabilityChange
+            # direct_code_deploy (set at configure) installs requirements.txt with `uv pip install`
+            # from backend/, where uv reads the [tool.uv] docutils override in backend/pyproject.toml.
             uv run agentcore launch --auto-update-on-conflict @agentCoreEnvArgs
             if ($LASTEXITCODE -ne 0) { throw "agentcore launch failed (exit code $LASTEXITCODE)" }
             Start-Sleep -Seconds 10
@@ -634,6 +644,7 @@ function Deploy-GameAgent {
         # ConflictException. Wait (read-only) before the launch below updates it.
         Write-GameAgentStatus 'Waiting for the AgentCore Runtime to reach a terminal status...' -Type Info
         Invoke-GameAgentPlatformVersion -RuntimeId $runtimeId -Region $Region -WaitOnly
+        # direct_code_deploy installs from backend/, so uv reads the docutils override in pyproject.toml.
         uv run agentcore launch --auto-update-on-conflict @agentCoreEnvArgs
         if ($LASTEXITCODE -ne 0) { throw "agentcore launch (runtime environment update) failed (exit code $LASTEXITCODE)" }
         Write-GameAgentStatus 'AgentCore Runtime updated with role models and available service configuration' -Type Success
