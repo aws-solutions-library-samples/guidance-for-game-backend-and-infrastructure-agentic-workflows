@@ -688,12 +688,16 @@ function Deploy-GameAgent {
             # deploy.sh). The unique tag is the frontend stack's ImageTag: with a
             # constant tag the stack parameters never change and ECS Express keeps
             # running the task it resolved at first deploy.
-            $shortSha = (git -C $repoRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
-            if ($LASTEXITCODE -ne 0 -or -not $shortSha) { $shortSha = 'manual' }
+            $shortSha = $null
+            try { $shortSha = (git -C $repoRoot rev-parse --short HEAD 2>$null | Out-String).Trim() } catch { $shortSha = $null }
+            if (-not $shortSha -or $LASTEXITCODE -ne 0) { $shortSha = 'manual' }
             $frontendImageTag = "deploy-$shortSha-$(Get-Date -Format 'yyyyMMddHHmmss')"
             docker build --platform linux/amd64 -t "${frontendEcrRepo}:latest" -t "${frontendEcrRepo}:$frontendImageTag" .
+            if ($LASTEXITCODE -ne 0) { throw 'docker build failed for the frontend image' }
             docker push "${frontendEcrRepo}:latest"
+            if ($LASTEXITCODE -ne 0) { throw 'docker push failed for the frontend :latest tag' }
             docker push "${frontendEcrRepo}:$frontendImageTag"
+            if ($LASTEXITCODE -ne 0) { throw "docker push failed for the frontend tag $frontendImageTag" }
             Write-Host "   Frontend image tag: $frontendImageTag"
             Write-GameAgentStatus 'Frontend container pushed' -Type Success
 
@@ -752,10 +756,13 @@ function Deploy-GameAgent {
         # and the user sees neither an answer nor an error (#250). Idempotent.
         if ($frontendAlbArn -and $frontendAlbArn -ne 'None') {
             Write-Host '   Setting ALB idle timeout to 190s (default 60s severs long agent runs)...'
-            Invoke-Aws elbv2 modify-load-balancer-attributes `
+            $appliedIdleTimeout = Invoke-Aws elbv2 modify-load-balancer-attributes `
                 --load-balancer-arn $frontendAlbArn `
                 --attributes Key=idle_timeout.timeout_seconds,Value=190 `
-                --region $Region | Out-Null
+                --region $Region `
+                --query 'Attributes[?Key==`idle_timeout.timeout_seconds`].Value' `
+                --output text
+            Write-Host "   ALB idle timeout applied: $appliedIdleTimeout s"
         }
 
         Deploy-Stack -StackName "$ProjectName-security" `
