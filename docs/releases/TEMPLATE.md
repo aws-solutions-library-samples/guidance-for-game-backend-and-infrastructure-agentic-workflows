@@ -37,8 +37,12 @@ that was waived for this release and link its waiver issue.
 
 The public compatibility and support contract for this pre-1.0 series: supported
 regions, models, and any breaking changes relative to the previous tag. Name the
-validated Region, the one where the release commit was deployed, validated, torn
-down and the account verified, as the evidence comment records.
+planned validation Region, the one where the release commit will be deployed,
+validated and torn down. These notes merge before that validation, so they
+cannot report its result; the evidence comment records it and must name the
+same Region. If validation moves to another Region, or finds an issue that must
+be listed under known issues, fix these notes. That fix is a new release
+commit, so the validation is redone on it.
 
 ## Deployment
 

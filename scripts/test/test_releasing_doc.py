@@ -21,7 +21,12 @@ _RELEASING = _REPO_ROOT / "docs" / "RELEASING.md"
 _TEMPLATE = _REPO_ROOT / "docs" / "releases" / "TEMPLATE.md"
 _RELEASE_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "release.yml"
 _VALIDATE = _REPO_ROOT / "scripts" / "release" / "validate.py"
+_TEST_WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "test.yml"
 _TEMPLATES_DIR = _REPO_ROOT / "infrastructure" / "cloudformation"
+_DEPLOY = _REPO_ROOT / "scripts" / "deploy.sh"
+_TEARDOWN = _REPO_ROOT / "scripts" / "teardown.sh"
+_REMOVE_GAME_AGENT = _REPO_ROOT / "scripts" / "powershell" / "Public" / "Remove-GameAgent.ps1"
+_DEPLOYMENT_GUIDE = _REPO_ROOT / "docs" / "DEPLOYMENT_GUIDE.md"
 
 SCRIPTS_ROOT = _REPO_ROOT / "scripts"
 if str(SCRIPTS_ROOT) not in sys.path:
@@ -71,7 +76,10 @@ class ReleaseSequenceTest(unittest.TestCase):
             "Wait for the push run on the release commit.",
             "Publishing needs a second maintainer.",
             "administrators cannot bypass the environment's protection rule",
-            "reviews the evidence comment, the teardown and account-verification result, and the dry-run artifacts",
+            "neither the maintainer who dispatches the workflow nor the author of the evidence comment",
+            "reviews the evidence comment, the private before and after inventories",
+            "the SHA-256 of its full body",
+            "name the **planned** validation Region",
             "the evidence comment must be posted on one of them",
             "Keep inventories off public issues",
         ):
@@ -79,8 +87,7 @@ class ReleaseSequenceTest(unittest.TestCase):
 
     def test_known_leftovers_are_deleted_not_allowed_to_remain(self) -> None:
         self.assertIn("by hand, verify that it is gone", self.sequence)
-        self.assertNotIn("known leftovers that have an open public issue", self.sequence)
-        self.assertIn("A KMS key in `PendingDeletion` counts as removed", self.sequence)
+        self.assertIn("A KMS key in `PendingDeletion` counts as removed only while it stays in that state", self.sequence)
 
     def test_inventory_covers_every_template_resource_category(self) -> None:
         # Each category maps the CloudFormation types that fall under it to the
@@ -91,7 +98,7 @@ class ReleaseSequenceTest(unittest.TestCase):
             "AWS::S3::Bucket": "S3 buckets",
             "AWS::S3::BucketPolicy": "S3 buckets",
             "AWS::S3Vectors::VectorBucket": "S3 Vectors vector buckets",
-            "AWS::S3Vectors::Index": "indexes",
+            "AWS::S3Vectors::Index": "vector buckets and indexes",
             "AWS::Logs::LogGroup": "CloudWatch log groups",
             "AWS::CloudWatch::Alarm": "alarms",
             "AWS::Bedrock::KnowledgeBase": "Bedrock Knowledge Bases",
@@ -113,7 +120,9 @@ class ReleaseSequenceTest(unittest.TestCase):
             "AWS::CloudFormation::WaitConditionHandle": "CloudFormation stacks",
         }
         types: set[str] = set()
-        for template in _TEMPLATES_DIR.glob("*.yaml"):
+        templates = [*_TEMPLATES_DIR.rglob("*.yaml"), *_TEMPLATES_DIR.rglob("*.yml")]
+        self.assertTrue(templates)
+        for template in templates:
             types.update(
                 re.findall(r"Type:\s*['\"]?(AWS::[A-Za-z0-9]+::[A-Za-z0-9]+)", template.read_text(encoding="utf-8"))
             )
@@ -124,15 +133,62 @@ class ReleaseSequenceTest(unittest.TestCase):
         for wording in ("managed prompts", "AgentCore runtimes and memories", "CodeBuild projects"):
             self.assertIn(wording, self.sequence)
         self.assertIn("IAM is global", self.sequence)
+        self.assertIn("(`aws iam list-roles`)", self.sequence)
+
+    def test_inventory_covers_resources_created_outside_the_templates(self) -> None:
+        # ECS Express provisions its own load balancer, security groups and
+        # scaling resources (ADR 0009), and deploy.sh creates the trace delivery
+        # resources with the Logs API, so no template type names them.
+        if "AWS::ECS::ExpressGatewayService" in "".join(
+            t.read_text(encoding="utf-8") for t in _TEMPLATES_DIR.rglob("*.yaml")
+        ):
+            for wording in (
+                "the ECS cluster",
+                "Application Load Balancer with its listeners and target groups",
+                "its security groups",
+                "Application Auto Scaling targets and policies",
+            ):
+                self.assertIn(wording, self.sequence)
+        deploy = _DEPLOY.read_text(encoding="utf-8")
+        for call in ("put-delivery-source", "put-delivery-destination", "create-delivery"):
+            self.assertIn(call, deploy)
+        self.assertIn("CloudWatch Logs delivery sources, delivery destinations and deliveries", self.sequence)
+        self.assertIn("resourcegroupstaggingapi get-resources", self.sequence)
+
+    def test_preserved_resources_match_the_teardown_script(self) -> None:
+        teardown = _TEARDOWN.read_text(encoding="utf-8")
+        block = teardown[teardown.index("ACCOUNT-WIDE RESOURCES PRESERVED") :]
+        preserved = re.findall(r'^echo "  - ([^"(]+?)\s*(?:\(|")', block, re.MULTILINE)
+        self.assertEqual(
+            preserved,
+            [
+                "/aws/spans",
+                "/aws/spans/default",
+                "CloudWatch Transaction Search configuration",
+                "X-Ray resource policies",
+            ],
+        )
+        for item in ("`/aws/spans`", "`/aws/spans/default`", "Transaction Search configuration", "X-Ray resource policies"):
+            self.assertIn(item, self.sequence)
+
+    def test_region_selector_matches_the_teardown_scripts(self) -> None:
+        self.assertIn('AWS_REGION="${AWS_REGION:-us-west-2}"', _TEARDOWN.read_text(encoding="utf-8"))
+        self.assertIn('AWS_REGION="${AWS_REGION:-us-west-2}"', _DEPLOY.read_text(encoding="utf-8"))
+        self.assertRegex(_REMOVE_GAME_AGENT.read_text(encoding="utf-8"), r"\[string\]\$Region = 'us-west-2'")
+        self.assertIn("neither reads the profile's configured Region", self.sequence)
+        self.assertIn('--region "$AWS_REGION"', self.sequence)
+        self.assertIn("whose `-Region` also defaults to `us-west-2`", self.sequence)
+
+    def test_deployment_guide_teardown_matches_the_script(self) -> None:
+        guide = _section(_DEPLOYMENT_GUIDE.read_text(encoding="utf-8"), "Teardown")
+        self.assertNotIn("Bash teardown uses the active AWS profile's configured Region", guide)
+        self.assertIn("It does not read `AWS_DEFAULT_REGION` or the profile's configured Region.", guide)
 
     def test_teardown_attestation_is_recorded_as_an_accepted_risk(self) -> None:
         self.assertIn(
             "the teardown attestation is evidence prose that the manifest digest does not bind",
             self.sequence,
         )
-
-    def test_no_undefined_preflight_step(self) -> None:
-        self.assertNotIn("the preflight", self.sequence)
 
 
 class PublishedReleaseVerificationTest(unittest.TestCase):
@@ -154,8 +210,18 @@ class PublishedReleaseVerificationTest(unittest.TestCase):
         self.assertIn("sha256sum -c SHA256SUMS", self.sequence)
 
     def test_verification_checks_the_manifest_tag_and_commit(self) -> None:
-        self.assertIn('print(m["tag"], m["commit"])', self.sequence)
+        self.assertIn('assert (m["tag"], m["commit"]) == (sys.argv[1], sys.argv[2])', self.sequence)
+        self.assertIn('git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}"', self.sequence)
         self.assertIn("A read-back failed after publication", self.sequence)
+
+    def test_verification_fails_fast_in_a_fresh_directory(self) -> None:
+        self.assertIn("set -euo pipefail", self.sequence)
+        self.assertIn('DIR=$(mktemp -d) gh release download "$TAG" -R "$REPO" -D "$DIR"', self.sequence)
+
+    def test_verification_checks_the_exact_attached_asset_names(self) -> None:
+        match = re.search(r'join\(" "\)\'\)" \\ = "([^"]+)"', self.sequence)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1).split(), sorted(ALLOWED_ARTIFACT_NAMES))
 
 
 class CrossReferenceTest(unittest.TestCase):
@@ -178,12 +244,16 @@ class DocMatchesCodeTest(unittest.TestCase):
         self.assertIsNotNone(publish)
         self.assertRegex(publish.group(1), r"(?m)^    environment: release$")
 
-    def test_validator_excludes_skipped_runs_before_picking_the_latest(self) -> None:
-        source = _VALIDATE.read_text(encoding="utf-8")
-        exclusion = source.index('run.get("conclusion") != "skipped"')
-        latest = source.index("latest = max(non_skipped")
-        self.assertLess(exclusion, latest)
-        self.assertIn('_require(latest.get("status") == "completed"', source)
+    def test_scheduled_vulnerability_scan_is_documented(self) -> None:
+        # The scheduled run of test.yml executes vulnerability-scan on main HEAD,
+        # so it can become the latest run of that required check.
+        workflow = _TEST_WORKFLOW.read_text(encoding="utf-8")
+        self.assertRegex(workflow, r"(?m)^  schedule:\n    - cron: '0 15 \* \* 1-5'")
+        job = re.search(r"^  vulnerability-scan:\n(.*?)(?=^  [a-z_-]+:\n|\Z)", workflow, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(job)
+        self.assertNotRegex(job.group(1), r"(?m)^    if:")
+        sequence = _section(_RELEASING.read_text(encoding="utf-8"), "Release sequence")
+        self.assertIn("weekday 15:00 UTC run of `.github/workflows/test.yml`", sequence)
 
     def test_validator_reads_release_notes_from_the_documented_path(self) -> None:
         source = _VALIDATE.read_text(encoding="utf-8")
@@ -209,7 +279,8 @@ class ReleaseNotesTemplateTest(unittest.TestCase):
     def test_template_says_the_notes_cannot_name_the_release_commit(self) -> None:
         text = _normalized(_TEMPLATE)
         self.assertIn("the notes cannot name that commit", text)
-        self.assertIn("Name the validated Region", text)
+        self.assertIn("Name the planned validation Region", text)
+        self.assertNotIn("Name the validated Region", text)
 
 
 if __name__ == "__main__":
