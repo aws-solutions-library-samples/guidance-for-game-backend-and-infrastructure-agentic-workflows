@@ -139,14 +139,11 @@ Stop-GameAgentDev -FrontendOnly
 ### Remove Infrastructure
 
 ```powershell
-# Remove with confirmation prompt
-Remove-GameAgent
+# Remove with confirmation prompt; pass the deployment's Region and profile
+Remove-GameAgent -Region "us-west-2" -Profile "default"
 
 # Force removal without confirmation
-Remove-GameAgent -Force
-
-# Remove from specific region
-Remove-GameAgent -Region "us-east-1"
+Remove-GameAgent -Region "us-west-2" -Profile "default" -Force
 ```
 
 ## 📚 Command Reference

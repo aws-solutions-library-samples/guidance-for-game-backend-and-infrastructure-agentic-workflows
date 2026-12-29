@@ -138,7 +138,7 @@ data cannot override them. See
 # AWS_PROFILE=<your-profile> ./deploy-all.sh
 ```
 
-This automated script (`scripts/deploy.sh`; step numbers match its output, and the list leaves out minor sub-steps such as 1.7, 2b, 5c, 6b and 7b):
+This automated script (`scripts/deploy.sh`; step numbers match its output, and the list leaves out sub-steps such as 2b, 5c, 6b and 7b). Step 1.7 changes account-wide X-Ray and CloudWatch Logs settings only when `GBAW_CONFIGURE_ACCOUNT_OBSERVABILITY=true`; see [Account-wide Observability](#account-wide-observability-scoped-and-opt-in). The steps:
 1. Downloads the Knowledge Base source documents (Step 0)
 2. Deploys the Solution ID tracking stack (Step 0.5)
 3. Creates base infrastructure: Cognito, IAM, ECR (Step 1)
@@ -148,7 +148,7 @@ This automated script (`scripts/deploy.sh`; step numbers match its output, and t
 7. Deploys the observability stack (Step 3)
 8. Creates and seeds the Knowledge Bases and wires them to the runtime (Steps 4, 5 and 5b)
 
-With Docker available, it also:
+When Docker is installed and running, it also:
 
 9. Builds and pushes the frontend container (Step 6)
 10. Deploys the frontend on ECS Express: Fargate and an ALB (Step 7)
@@ -896,32 +896,75 @@ PowerShell Step 3 — Delete (explicit, opt-in). Nothing is deleted until you ru
 Cognito user pool `game-agent-users` and its accounts, AgentCore Memory
 (conversation history), the `game-agent-cost-report-snapshots` table, every
 version in the CloudTrail logs bucket, the `/aws/cloudtrail/game-agent` log group,
-the CloudTrail KMS key (scheduled for deletion) and the access logs bucket. Export
-the CloudTrail and access logs first if you must keep them. Teardown installs `jq`
-with `brew` or `sudo apt-get` when it is missing, and needs `yq` and `uv`.
+the CloudTrail KMS key (scheduled for deletion), the access logs bucket, the
+backend, frontend and runtime ECR repositories with their images, and the
+downloaded Knowledge Base documents in `docs/`. Export the CloudTrail and access
+logs first if you must keep them.
+
+Some deletions match by name prefix across the whole account and Region, not by
+this deployment: every managed prompt named `game-agent-*`, and every AgentCore
+runtime and Memory named `gameagent*`, whichever deployment owns it. That
+includes another deployment's conversation history. There is no switch to turn
+this off, and PowerShell's `-ProjectName` does not change these prefixes. Do not
+run the teardown in an account and Region where another copy of this guidance
+runs. If you are not sure, list them first, with `AWS_REGION` set to the
+deployed Region, and check that every result is yours. Do this before every run,
+re-runs included:
+
+```bash
+aws bedrock-agentcore-control list-agent-runtimes --region "$AWS_REGION" \
+  --query 'agentRuntimes[?starts_with(agentRuntimeName, `gameagent`)].[agentRuntimeId,agentRuntimeName]' --output text
+aws bedrock-agentcore-control list-memories --region "$AWS_REGION" \
+  --query 'memories[?starts_with(id, `gameagent`)].id' --output text
+aws bedrock-agent list-prompts --region "$AWS_REGION" \
+  --query 'promptSummaries[?starts_with(name, `game-agent-`)].name' --output text
+```
+
+Teardown needs `yq` and `uv`. Install `jq` before you start: when it is missing,
+the Bash teardown runs `brew install jq` or `sudo apt-get install -y jq` before it
+asks for confirmation, and on other systems it exits.
 
 This section describes the teardown on `main`. The `v0.1.0` tag behaves
 differently; see the known issues in the [v0.1.0 release notes](releases/v0.1.0.md).
 
-Run the teardown with the account, profile and Region the deployment used, and
-check the account with `aws sts get-caller-identity` before you confirm (use `--yes` only
-after that check and `echo $AWS_REGION` show the account and Region you intend):
+Run the teardown with the account, profile and Region the deployment used. Check
+the account and Region before you confirm, and use `--yes` only after that check:
 
 ```bash
 export AWS_PROFILE=default   # replace with the deployment profile
 export AWS_REGION=us-west-2  # replace with the deployed Region
 aws sts get-caller-identity
+echo "Region: $AWS_REGION"
 ./teardown-all.sh            # --yes skips the prompt; use it only in automation
 ```
 
-On Windows, run `Remove-GameAgent -Region us-west-2 -Profile default` with the
-deployment's Region and profile; `-Force` skips the confirmation. Always pass
-`-Profile`, because without it PowerShell uses `AWS_PROFILE` from `ui/.env.local`
-even when `$env:AWS_PROFILE` is set. `Remove-GameAgent` also sets `$env:AWS_PROFILE`
-and `$env:AWS_REGION` for the session and does not restore them. Both paths run
-the same steps and report the same summary, except that the Bash summary adds a
-`Knowledge Base helper: exited with status N` line and its preserved-resources
-list also names `/aws/spans/default`.
+On Windows, check the account with the same profile first, because
+`Remove-GameAgent` shows the account only after you confirm:
+
+```powershell
+aws sts get-caller-identity --profile default
+Remove-GameAgent -Region us-west-2 -Profile default
+```
+
+Use the deployment's Region and profile; `-Force` skips the confirmation. Always
+pass `-Profile`, because without it PowerShell uses `AWS_PROFILE` from
+`ui/.env.local` even when `$env:AWS_PROFILE` is set. `Remove-GameAgent` also sets
+`$env:AWS_PROFILE` and `$env:AWS_REGION` for the session and does not restore them.
+
+Both paths delete the same AWS resources in the same order. They differ in a few
+places:
+
+- Bash shows the account before the confirmation prompt; PowerShell shows it after.
+- Bash installs a missing `jq`; PowerShell does not use it.
+- PowerShell takes `-ProjectName` for stack and bucket names; Bash always uses
+  `game-agent`.
+- Bash removes `docs/kb-sources/*/*.md`; PowerShell removes every `*.md` under
+  `docs/kb-sources`, at any depth.
+- They clean different prompt ARN names from `backend/.env.local` (see Local
+  State Files).
+- A Knowledge Base failure shows in the Bash summary as `Knowledge Base helper:
+  exited with status N` and in PowerShell as `Knowledge Base teardown: <error>`.
+- The Bash preserved-resources list also names `/aws/spans/default`.
 
 ### Region and Profile
 
@@ -939,7 +982,10 @@ Before deleting anything, both read the runtime ARN in
 nothing deleted when `yq` is not installed, when the file cannot be read, or when
 the ARN's Region differs from the teardown Region. The mismatch message names both
 Regions and the command to re-run against the deployed one. Bash exits 1;
-PowerShell throws a terminating error. A shared Region precedence for deploy and
+PowerShell throws a terminating error. This check needs the state file and the
+runtime ARN in it. Without them nothing catches a wrong Region, and the teardown
+deletes the `game-agent-*` stacks and the prefix matches in whatever Region it
+resolved, `us-west-2` by default. A shared Region precedence for deploy and
 teardown is proposed in [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
 
 ### What Is Deleted, in Order
@@ -953,7 +999,7 @@ teardown is proposed in [#862](https://github.com/aws-solutions-library-samples/
 | 2 | `game-agent-frontend` stack |
 | 3.5 | `game-agent-guardrails` stack |
 | 4 | The AgentCore Memory, then the runtime and its ECR repository (`agentcore destroy --force --delete-ecr-repo`), both read from `backend/.bedrock_agentcore.yaml`. The teardown waits up to 5 minutes for the runtime to be gone. |
-| 4 (orphan sweep) | Any other AgentCore runtime whose name starts with `gameagent` and any Memory whose ID starts with `gameagent`. Resources already `DELETING` are skipped. The sweep runs even when there is no state file. It matches by name prefix across the whole account and Region, so in a shared account run `list-agent-runtimes` and `list-memories` first. |
+| 4 (orphan sweep) | Any other AgentCore runtime whose name starts with `gameagent` and any Memory whose ID starts with `gameagent`. Resources already `DELETING` are skipped. The sweep runs even when there is no state file. It matches by name prefix across the whole account and Region, whichever deployment owns the resource (see the warning above). |
 | 5 | The access logs bucket `game-agent-access-logs-<account-id>-<region>` (retained by CloudFormation), then the `game-agent-infrastructure` stack |
 | 5c | `game-agent-solution-tracking` stack |
 | 6 | Local files: the downloaded `docs/kb-sources/*/*.md` documents and `docs/.kb-cache` |
@@ -967,22 +1013,29 @@ not yet remove are tracked in
 
 ### How Results Are Counted
 
-Stacks, AgentCore resources and Knowledge Bases count as gone only on an explicit
-not-found answer or a confirmed deletion:
+Stacks, AgentCore resources and Knowledge Bases count as gone on an explicit
+not-found answer or a successful deletion, with the two runtime exceptions noted
+below:
 
 - **Stacks.** A stack is "not found" only on CloudFormation's `ValidationError`
   ... `does not exist` answer. Any other lookup failure, such as `AccessDenied`,
   throttling or a network error, leaves the stack in place and lists it under
   "Stacks that could not be checked".
 - **AgentCore Memory and orphans.** A deletion is confirmed when it succeeds or
-  answers `ResourceNotFound`. Any other failure lists the resource under
-  "AgentCore resources that could not be deleted", with the CLI's first error
-  line.
+  answers `ResourceNotFound`. Any other failure prints the CLI's first error line
+  at that point, and the summary lists the resource under "AgentCore resources
+  that could not be deleted".
 - **AgentCore runtime.** A `ResourceNotFound` answer from `get-agent-runtime`
-  confirms the deletion. So does a successful `agentcore destroy` followed by a
-  lookup that fails for another reason. A runtime that still answers after 5
-  minutes, or a failed `agentcore destroy` whose lookup also fails, is reported as
-  "the deletion could not be confirmed".
+  confirms the deletion. A runtime that still answers after 5 minutes, or a failed
+  `agentcore destroy` whose lookup also fails, is reported as "the deletion could
+  not be confirmed". Two cases are counted as deleted without confirmation:
+  - a successful `agentcore destroy` followed by a lookup that fails for another
+    reason, such as `AccessDenied`, throttling or a network error;
+  - a state file with no runtime ARN, where the lookup is skipped and a failed
+    `agentcore destroy` is not reported.
+
+  In both cases the state file is then removed, and the runtime may still exist
+  and bill. Check it with the runtime command in Verify After Teardown.
 - **Orphan listings.** A failed runtime or Memory listing is reported as "could
   not be listed, so they were not checked", with its first error line.
 - **Knowledge Bases.** A KB stack whose deletion or re-check cannot be confirmed
@@ -1009,16 +1062,18 @@ CloudTrail bucket, does the same, sometimes with no message.
 | "Nothing to tear down": no stack and no state file. The orphan sweep, prompt deletion and access logs bucket removal still ran in that Region, so read the output above | 0 | returns |
 | Cancelled at the confirmation prompt | 0 | returns |
 
-Stacks that are not found do not make a run incomplete, so re-running the
-teardown after fixing the cause is safe.
+Stacks that are not found do not make a run incomplete, so you can re-run the
+teardown after fixing the cause. Each re-run repeats the prefix deletions, so list
+the prefix matches again first (see the warning at the top of this section).
 
 ### Local State Files
 
 - `backend/.bedrock_agentcore.yaml` is removed once the Memory and runtime
-  deletions are confirmed. It is kept when either is unconfirmed, so a re-run can
-  find them; the incomplete summary says so. Two caveats: when the file has no
-  runtime ARN, the file is removed even if `agentcore destroy` failed, and a
-  deleted Memory can still be `DELETING`.
+  deletions count as done (see How Results Are Counted). It is kept when either
+  is unconfirmed, so a re-run can find them; the incomplete summary says so. The
+  two unconfirmed runtime cases above also remove it, and a deleted Memory can
+  still be `DELETING`. Note the runtime ID before teardown if you want to check
+  it afterwards.
 - In `backend/.env.local`, the Knowledge Base IDs are removed only for the KB
   stacks confirmed deleted or not found, in both the `GBAW_` and the older
   unprefixed forms. The older `KNOWLEDGE_BASE_ID` is removed only when all three
@@ -1029,8 +1084,8 @@ teardown after fixing the cause is safe.
 
 ### Verify After Teardown
 
-Check the account and Region directly. Each command should print nothing, or
-only resources in `DELETING` or `DELETE_IN_PROGRESS`:
+Check the account and Region directly. After a complete teardown, these commands
+print nothing, or only resources in `DELETING` or `DELETE_IN_PROGRESS`:
 
 ```bash
 aws cloudformation list-stacks --region "$AWS_REGION" \
@@ -1043,18 +1098,52 @@ aws bedrock-agentcore-control list-memories --region "$AWS_REGION" \
 aws bedrock-agent list-prompts --region "$AWS_REGION" \
   --query 'promptSummaries[?starts_with(name, `game-agent-`)].name' --output text
 aws s3api list-buckets \
-  --query 'Buckets[?starts_with(Name, `game-agent-`) || starts_with(Name, `bedrock-agentcore-codebuild-sources-`)].Name' \
-  --output text
-aws logs describe-log-groups --region "$AWS_REGION" \
-  --log-group-name-prefix /aws/bedrock-agentcore/ --query 'logGroups[].logGroupName' --output text
-aws logs describe-delivery-sources --region "$AWS_REGION" \
-  --query 'deliverySources[].name' --output text
+  --query 'Buckets[?starts_with(Name, `game-agent-`)].Name' --output text
 ```
 
-The runtime's CloudWatch Logs delivery source, destination and delivery (created
-by deploy Step 2b) are not deleted by teardown and are not listed in #909 yet.
-Delete them by hand if you do not want them. Delivery sources from other
-deployments also appear, so judge each by name.
+`list-buckets` covers every Region, so ignore buckets whose names end in another
+Region.
+
+The teardown does not yet remove the resources below, so these commands are
+expected to print them ([#909](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/909)
+tracks the first four). The log groups keep the application logs they hold.
+
+```bash
+# The AgentCore starter toolkit's source bucket. Other AgentCore projects in
+# the account share it; do not delete it while any of them still deploy.
+aws s3api list-buckets \
+  --query 'Buckets[?starts_with(Name, `bedrock-agentcore-codebuild-sources-`)].Name' --output text
+# The runtime, Memory and frontend log groups.
+aws logs describe-log-groups --region "$AWS_REGION" \
+  --log-group-name-prefix /aws/bedrock-agentcore/runtimes/gameagent --query 'logGroups[].logGroupName' --output text
+aws logs describe-log-groups --region "$AWS_REGION" \
+  --log-group-name-prefix /aws/vendedlogs/bedrock-agentcore/memory/ --query 'logGroups[].logGroupName' --output text
+aws logs describe-log-groups --region "$AWS_REGION" \
+  --log-group-name-prefix /aws/ecs/default/game-agent-frontend --query 'logGroups[].logGroupName' --output text
+# The runtime's trace delivery from deploy Step 2b: source, destination and delivery.
+aws logs describe-delivery-sources --region "$AWS_REGION" \
+  --query 'deliverySources[?starts_with(name, `gameagent`)].[name,resourceArns[0]]' --output text
+aws logs describe-delivery-destinations --region "$AWS_REGION" \
+  --query 'deliveryDestinations[?starts_with(name, `gameagent`)].[name,arn]' --output text
+aws logs describe-deliveries --region "$AWS_REGION" \
+  --query 'deliveries[?starts_with(deliverySourceName, `gameagent`)].[id,deliverySourceName,deliveryDestinationArn]' --output text
+```
+
+The memory log group prefix can also match other AgentCore projects; this
+deployment's group names start with `gameagentruntime_mem-` after the log type.
+Delete a log group only when its name contains the runtime or Memory ID of the
+deployment you removed.
+
+The Step 2b names are `<runtime-id>-traces-source` and
+`<runtime-id>-traces-destination`. Delete them only for the runtime ID of the
+deployment you removed, and only when that runtime is gone. Delete in this order,
+because the delivery depends on the other two:
+
+```bash
+aws logs delete-delivery --id <delivery-id> --region "$AWS_REGION"
+aws logs delete-delivery-source --name <runtime-id>-traces-source --region "$AWS_REGION"
+aws logs delete-delivery-destination --name <runtime-id>-traces-destination --region "$AWS_REGION"
+```
 
 ## Troubleshooting
 

@@ -573,10 +573,12 @@ This solution implements defense-in-depth security controls across all layers:
 
 ## Cleanup
 
-Before running `./teardown-all.sh`, confirm the account and the configured
-profile Region match the deployment. The v0.1.0 Bash teardown can select a
-different Region from deployment and report success after partial cleanup.
-Follow the [deployment guide's teardown checks](docs/DEPLOYMENT_GUIDE.md#teardown).
+Before running `./teardown-all.sh`, confirm the account, and export `AWS_REGION`
+as the deployed Region. Teardown deletes every `game-agent-*` prompt and every
+`gameagent*` AgentCore runtime and Memory in that account and Region, including
+those of other deployments. The `v0.1.0` Bash teardown instead uses the profile's
+configured Region; see its release notes. Follow the
+[deployment guide's teardown checks](docs/DEPLOYMENT_GUIDE.md#teardown).
 
 ## Contributing
 
