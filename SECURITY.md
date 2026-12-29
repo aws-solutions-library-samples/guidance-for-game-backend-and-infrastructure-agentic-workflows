@@ -950,9 +950,13 @@ granted while the identity bypass is active. If `GBAW_HOSTED_RUNTIME=true` is
 combined with `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true`, `resolve_runtime_host()`
 raises `RuntimeBindError` and the process refuses to start. This is a
 config-drift guard rather than the sole barrier to exposure: `invoke_agent`
-already disregards the bypass whenever `GBAW_HOSTED_RUNTIME=true` (it computes
-`ALLOW_LOCAL_IDENTITY_BYPASS and not HOSTED_RUNTIME`), so the per-request
-Cognito JWT verifier runs in hosted mode regardless of the bypass flag.
+already disregards the bypass whenever the runtime shows any hosted signal:
+`GBAW_HOSTED_RUNTIME` set to anything other than empty or `false`, or a
+non-empty `GBAW_COGNITO_ISSUER` or `GBAW_COGNITO_CLIENT_ID`
+(`local_identity_bypass_active()`). The per-request Cognito JWT verifier
+therefore runs in hosted mode regardless of the bypass flag. A hosted runtime
+also refuses to start, and refuses each request, when `GBAW_TENANT_ID` or
+`GBAW_WORKSPACE_ID` is empty; both deployment scripts always set them.
 Refusing the contradictory combination at startup keeps a drifted configuration
 from taking effect silently. The deployment selectors set the hosted flag and
 never set the bypass, so hosted configuration cannot reach this combination.

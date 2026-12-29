@@ -365,6 +365,7 @@ class TestSharedModeScopeBoundary:
             patch.object(agentcore_main, "COST_SNAPSHOT_STORE_REQUIRED", False),
             patch.object(agentcore_main, "COST_SNAPSHOT_TABLE_NAME", ""),
             patch.object(agentcore_main, "ALLOW_LOCAL_IDENTITY_BYPASS", False),
+            patch.object(agentcore_main, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
             patch.object(agentcore_main, "COGNITO_ISSUER", "https://issuer.example"),
             patch.object(agentcore_main, "COGNITO_CLIENT_ID", "web-client"),
             patch.object(agentcore_main, "verify_cognito_runtime_identity", verifier),
@@ -391,6 +392,7 @@ class TestSharedModeScopeBoundary:
             patch.object(agentcore_main, "COST_SNAPSHOT_STORE_REQUIRED", False),
             patch.object(agentcore_main, "COST_SNAPSHOT_TABLE_NAME", ""),
             patch.object(agentcore_main, "ALLOW_LOCAL_IDENTITY_BYPASS", False),
+            patch.object(agentcore_main, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
             patch.object(agentcore_main, "COGNITO_ISSUER", issuer),
             patch.object(agentcore_main, "COGNITO_CLIENT_ID", client_id),
         ):
@@ -408,6 +410,7 @@ class TestSharedModeScopeBoundary:
         from runtime_identity import RuntimeIdentityError
 
         with (
+            patch.object(agentcore_main, "DEPLOYMENT_BINDINGS_CONFIGURED", True),
             patch.object(agentcore_main, "HOSTED_RUNTIME", True),
             patch.object(agentcore_main, "ALLOW_LOCAL_IDENTITY_BYPASS", True),
             patch.object(

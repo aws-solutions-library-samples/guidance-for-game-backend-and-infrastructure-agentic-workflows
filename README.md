@@ -333,7 +333,7 @@ the Bash development launcher.
 
 ```bash
 cd backend
-GBAW_HOSTED_RUNTIME=false GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true uv run python src/agentcore_main.py
+GBAW_HOSTED_RUNTIME=false GBAW_COGNITO_ISSUER= GBAW_COGNITO_CLIENT_ID= GBAW_ALLOW_LOCAL_IDENTITY_BYPASS=true uv run python src/agentcore_main.py
 ```
 
 ### Frontend Only

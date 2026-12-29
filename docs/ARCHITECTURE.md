@@ -251,7 +251,7 @@ not trusted.
 - `AGENTCORE_RUNTIME_ARN` - ARN of deployed AgentCore Runtime
 - `GBAW_COGNITO_ISSUER` - Deployment-owned Cognito token issuer used by runtime verification
 - `GBAW_COGNITO_CLIENT_ID` - Allowed Cognito app client used by runtime verification
-- `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS` - Explicit local-dev-only bypass set by `dev-start.sh`; never set in hosted deployments
+- `GBAW_ALLOW_LOCAL_IDENTITY_BYPASS` - Explicit local-dev-only bypass set by `dev-start.sh`; never set in hosted deployments; the runtime also ignores it when `GBAW_HOSTED_RUNTIME` is set to anything other than `false`, or when `GBAW_COGNITO_ISSUER` or `GBAW_COGNITO_CLIENT_ID` is set
 - `NODE_ENV` - Environment (development/production)
 - `BACKEND_URL` - For local development only (http://localhost:8080)
 
