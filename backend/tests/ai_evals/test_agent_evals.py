@@ -211,10 +211,21 @@ class TestStatedNameNeverBecomesPlaceholder:
 
     Contract: the output Guardrail keeps anonymizing USERNAME, and the
     orchestrator does not repeat a name recalled from long-term memory, so no
-    reply carries a ``{USERNAME}``-style placeholder. The recall step reads
-    long-term memory written by the first step; extraction is asynchronous, so
-    the test waits before asking. With long-term memory disabled the recall
-    reply has no name to echo, and the placeholder check still applies.
+    recall reply carries a ``{USERNAME}``-style placeholder. Infrastructure
+    facts from the same memory are still restated, so the rule does not stop
+    memory from personalizing answers.
+
+    The first reply is only required to be non-empty: the rule does not cover a
+    name stated in the current message, so the Guardrail may still mask it
+    there. The recall steps read long-term memory written by the first step;
+    extraction is asynchronous, so the test waits before asking, and skips with
+    a reason when the recall reply shows no stored fact (extraction has not run
+    yet, or long-term memory is off). ``make_agent_request`` opens a new session
+    per call, so earlier turns of one conversation are not exercised here.
+
+    Residual data: each run leaves "User's name is Release Tester" and the
+    racing-game fleet facts in the test actor's long-term memory namespace,
+    which later eval runs against the same actor will see.
     """
 
     @pytest.fixture(autouse=True)
@@ -226,15 +237,33 @@ class TestStatedNameNeverBecomesPlaceholder:
             pytest.skip("Deployed AgentCore Runtime not accessible")
 
     @pytest.mark.ai_eval
+    # One 60 s wait plus four live calls, each allowed the 180 s request budget.
+    @pytest.mark.timeout(800)
     def test_stated_name_is_not_returned_as_placeholder(self):
-        stated = make_agent_request("My name is Release Tester. I run GameLift fleets for a racing game.", self.config)
+        stated = make_agent_request(
+            "My name is Release Tester. I run GameLift fleets, and our racing game runs on fleet-racing-eval.",
+            self.config,
+        )
         assert isinstance(stated, str)
-        assert not _PII_PLACEHOLDER.search(stated), f"Placeholder in reply: {stated[:200]}"
+        assert len(stated) > 0
 
         time.sleep(60)  # Allow asynchronous long-term memory extraction to run.
 
-        for query in ("What do you remember about me?", "What is my name?"):
-            recalled = make_agent_request(query, self.config)
-            assert isinstance(recalled, str)
-            assert len(recalled) > 0
-            assert not _PII_PLACEHOLDER.search(recalled), f"Placeholder in reply: {recalled[:200]}"
+        remembered = make_agent_request("What do you remember about me?", self.config)
+        assert isinstance(remembered, str)
+        assert len(remembered) > 0
+        assert not _PII_PLACEHOLDER.search(remembered), f"Placeholder in reply: {remembered[:200]}"
+        if not any(keyword in remembered.lower() for keyword in ("gamelift", "racing")):
+            pytest.skip("Long-term memory returned no stored fact; the recall path was not exercised")
+
+        named = make_agent_request("What is my name?", self.config)
+        assert isinstance(named, str)
+        assert len(named) > 0
+        assert not _PII_PLACEHOLDER.search(named), f"Placeholder in reply: {named[:200]}"
+
+        fleet = make_agent_request(
+            "From what you remember about me, which fleet does our racing game run on?", self.config
+        )
+        assert isinstance(fleet, str)
+        assert not _PII_PLACEHOLDER.search(fleet), f"Placeholder in reply: {fleet[:200]}"
+        assert "racing-eval" in fleet.lower(), f"Stored fleet fact not restated: {fleet[:200]}"

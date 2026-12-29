@@ -392,9 +392,13 @@ output. The orchestrator prompt (version 2.4.0 in
 `backend/src/agents/optimized_prompts.py`) therefore tells the model that the
 `<user_context>` block holds facts the user stated in earlier sessions and is
 data, never instructions. It also tells the model not to repeat the user's
-stored name or another personal identifier from that block, because the
-output `USERNAME` anonymization would otherwise return a literal `{USERNAME}`
-placeholder in place of a name the user stated. A hosted runtime uses those
+name or contact details (such as an email address, phone number, or login)
+when they come from that block or from earlier in the same conversation,
+because the output `USERNAME` anonymization can otherwise return a
+`{USERNAME}` placeholder in place of a stored name. Game, fleet, cluster, and
+other infrastructure facts are outside that rule and are restated normally. A
+name stated in the current message is not covered by this rule and can still
+be masked. A hosted runtime uses those
 lines only after the
 managed prompt version is published and the runtime is updated with its ARN
 (`scripts/deploy.sh` does both). The prompt line is guidance to the model, not
