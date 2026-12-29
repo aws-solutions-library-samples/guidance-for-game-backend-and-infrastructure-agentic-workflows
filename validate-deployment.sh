@@ -11,6 +11,15 @@ PROJECT_NAME="game-agent"
 # read, because deploy.sh ignores it; reading it here validated a Region the
 # deployment never used. The default also keeps `set -u` from aborting.
 AWS_REGION="${AWS_REGION:-us-west-2}"
+if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
+    echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
+    exit 2
+fi
+# Export the Region for every AWS call, including the ones without --region. The
+# AWS CLI reads AWS_DEFAULT_REGION (and AWS CLI v2 also AWS_REGION) before the
+# profile's Region, so this keeps the profile or an exported AWS_DEFAULT_REGION
+# from sending some checks to another Region.
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 # Resolve AWS profile from environment or ui/.env.local (matches scripts/deploy.sh).
 # An explicitly set AWS_PROFILE always wins; otherwise fall back to ui/.env.local.

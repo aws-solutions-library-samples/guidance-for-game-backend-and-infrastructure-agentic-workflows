@@ -18,6 +18,12 @@ AGENTCORE_CONFIG="${GBAW_AGENTCORE_CONFIG_FILE:-backend/.bedrock_agentcore.yaml}
 # AWS_REGION, otherwise us-west-2 (#890). AWS_DEFAULT_REGION and the profile's
 # Region are not read, because deploy.sh does not read them either.
 AWS_REGION="${AWS_REGION:-us-west-2}"
+if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
+    echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
+    exit 2
+fi
+# Every call below passes --region; the export also covers any call added later.
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 # Resolve AWS profile from environment or ui/.env.local (same as backend settings.py)
 if [ -z "$AWS_PROFILE" ]; then
@@ -92,7 +98,7 @@ case "${1:-check}" in
             echo -e "${GREEN}✅ Deployment detected${NC}"
             exit 0
         else
-            echo -e "${RED}❌ No deployment found${NC}"
+            echo -e "${RED}❌ No deployment found in Region ${AWS_REGION}${NC}"
             exit 1
         fi
         ;;
@@ -101,6 +107,7 @@ case "${1:-check}" in
             get_deployment_urls
         else
             echo "DEPLOYED=false"
+            echo "No deployment found in Region ${AWS_REGION}" >&2
             exit 1
         fi
         ;;
@@ -113,8 +120,9 @@ case "${1:-check}" in
 
             echo -e "${BLUE}🌐 Frontend: $FRONTEND_URL${NC}"
             echo -e "${BLUE}🤖 Runtime: $RUNTIME_ID${NC}"
+            echo -e "${BLUE}🌍 Region: $AWS_REGION${NC}"
         else
-            echo -e "${RED}❌ Stack Status: NOT DEPLOYED${NC}"
+            echo -e "${RED}❌ Stack Status: NOT DEPLOYED in Region ${AWS_REGION}${NC}"
             echo -e "${YELLOW}💡 Run ./deploy-all.sh to deploy${NC}"
         fi
         ;;

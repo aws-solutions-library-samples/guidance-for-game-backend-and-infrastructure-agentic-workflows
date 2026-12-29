@@ -26,7 +26,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-AWS_REGION="${AWS_REGION:-$(aws configure get region 2>/dev/null || echo us-west-2)}"
+# Same Region selection as scripts/deploy.sh: an exported AWS_REGION, otherwise
+# us-west-2 (#890). The profile's Region is not read, because deploy.sh ignores it.
+AWS_REGION="${AWS_REGION:-us-west-2}"
 LOOKBACK_HOURS=24
 RUNTIME_ID=""
 
