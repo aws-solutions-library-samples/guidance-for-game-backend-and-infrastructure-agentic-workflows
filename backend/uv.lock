@@ -3,7 +3,7 @@ revision = 5
 requires-python = ">=3.13.9, <3.14"
 
 [manifest]
-overrides = [{ name = "docutils", specifier = ">=0.23.1" }]
+overrides = [{ name = "docutils", specifier = ">=0.23.1,<0.24" }]
 
 [[package]]
 name = "aiofile"

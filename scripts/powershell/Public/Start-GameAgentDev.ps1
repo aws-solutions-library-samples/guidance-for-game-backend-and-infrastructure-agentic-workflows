@@ -114,7 +114,7 @@ function Start-GameAgentDev {
         Write-GameAgentStatus "Starting frontend on port $FrontendPort..." -Type Info
 
         if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-            throw 'npm not found. Install Node.js 18+: https://nodejs.org/'
+            throw 'npm not found. Install Node.js 24.x (minimum 20.19 or 22.12): https://nodejs.org/'
         }
 
         if (Test-GameAgentPort -Port $FrontendPort) {

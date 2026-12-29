@@ -788,11 +788,14 @@ its runtime impact:
   needs them today.
 
 **Container-fallback ECR grant.** The deployed runtime uses AgentCore
-`direct_code_deploy` and pulls no image, but the toolkit prints a warning and
-continues with container deployment when `zip` is unavailable (e.g. the
-native-Windows PowerShell path). The scoped ECR pull/auth grant is retained so
-that fallback keeps working; making the Windows path force `direct_code_deploy`
-would let the grant be dropped later.
+`direct_code_deploy` and pulls no image. Both `scripts/deploy.sh` and
+`Deploy-GameAgent` now pass `--deployment-type direct_code_deploy` to
+`agentcore configure` and require `zip` up front, so the toolkit's silent
+container fallback is no longer reachable from the repository's deployment
+paths (container mode would also install `requirements.txt` without the
+`[tool.uv]` docutils override in `backend/pyproject.toml`). The scoped ECR
+pull/auth grant is still retained for agents configured as `container` before
+this change; it can be dropped in a later change.
 
 ---
 

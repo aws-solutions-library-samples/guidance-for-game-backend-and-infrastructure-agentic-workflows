@@ -64,6 +64,15 @@ if ! command -v yq &> /dev/null; then
     exit 1
 fi
 
+# The AgentCore starter toolkit only selects direct_code_deploy when `zip` is on
+# PATH; the configure step below requests it explicitly, so check before any
+# stack is deployed. Container mode would install requirements.txt without
+# backend/pyproject.toml and miss its [tool.uv] docutils override.
+if ! command -v zip &> /dev/null; then
+    echo "❌ zip not found. Install it with your package manager (for example: sudo apt-get install -y zip)"
+    exit 1
+fi
+
 if ! command -v jq &> /dev/null; then
     echo "⚠️  jq not found, attempting to install..."
     if [[ "$OSTYPE" == "darwin"* ]] && command -v brew &> /dev/null; then
@@ -1213,6 +1222,7 @@ uv run agentcore configure \
   --requirements-file requirements.txt \
   --authorizer-config "$AGENTCORE_AUTHORIZER_CONFIG" \
   --request-header-allowlist Authorization \
+  --deployment-type direct_code_deploy \
   --non-interactive
 echo "✅ AgentCore JWT configuration ready"
 
@@ -1236,8 +1246,8 @@ else
   if ! run_toolkit_preflight; then
     exit 1
   fi
-  # Run from backend/: the toolkit installs requirements.txt with `uv pip install`, and
-  # uv sees the [tool.uv] docutils override in backend/pyproject.toml only from backend/.
+  # direct_code_deploy (set at configure) installs requirements.txt with `uv pip install`
+  # from backend/, where uv reads the [tool.uv] docutils override in backend/pyproject.toml.
   # Without it the docutils pin conflicts with awscli.
   uv run agentcore launch --auto-update-on-conflict "${AGENTCORE_ENV_ARGS[@]}"
 
@@ -1374,8 +1384,8 @@ fi
 # ConflictException. Wait (read-only) before the launch below updates it.
 echo "⏳ Waiting for the AgentCore Runtime to reach a terminal status..."
 run_agentcore_platform_version_helper "$RUNTIME_ID" --wait-only
-# Run from backend/ so uv sees the [tool.uv] docutils override in backend/pyproject.toml
-# (requirements.txt pins docutils above awscli's declared range).
+# direct_code_deploy runs `uv pip install` from backend/, so uv sees the [tool.uv] docutils
+# override in backend/pyproject.toml (requirements.txt pins docutils above awscli's range).
 uv run agentcore launch --auto-update-on-conflict "${LAUNCH_ENV_ARGS[@]}"
 echo "✅ AgentCore Runtime updated with role models and available service configuration"
 
