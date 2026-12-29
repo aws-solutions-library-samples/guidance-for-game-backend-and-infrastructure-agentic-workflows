@@ -1236,6 +1236,9 @@ else
   if ! run_toolkit_preflight; then
     exit 1
   fi
+  # Run from backend/: the toolkit installs requirements.txt with `uv pip install`, and
+  # uv sees the [tool.uv] docutils override in backend/pyproject.toml only from backend/.
+  # Without it the docutils pin conflicts with awscli.
   uv run agentcore launch --auto-update-on-conflict "${AGENTCORE_ENV_ARGS[@]}"
 
   # Wait for runtime to be ready
@@ -1371,6 +1374,8 @@ fi
 # ConflictException. Wait (read-only) before the launch below updates it.
 echo "⏳ Waiting for the AgentCore Runtime to reach a terminal status..."
 run_agentcore_platform_version_helper "$RUNTIME_ID" --wait-only
+# Run from backend/ so uv sees the [tool.uv] docutils override in backend/pyproject.toml
+# (requirements.txt pins docutils above awscli's declared range).
 uv run agentcore launch --auto-update-on-conflict "${LAUNCH_ENV_ARGS[@]}"
 echo "✅ AgentCore Runtime updated with role models and available service configuration"
 

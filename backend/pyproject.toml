@@ -98,8 +98,9 @@ dev = [
 
 [tool.uv]
 # awscli (via awslabs.aws-api-mcp-server) pins docutils<=0.19, which carries
-# GHSA-c3cf-rq9c-2hg9. docutils is used by awscli only to render `aws help`;
-# the MCP server never calls it. Remove once awscli lifts the pin.
+# GHSA-c3cf-rq9c-2hg9. awscli imports docutils at startup and uses it to render
+# `aws help`; the MCP server's help tool and parser were verified with 0.23.x.
+# Remove once awscli lifts the pin.
 override-dependencies = ["docutils>=0.23.1"]
 
 [tool.black]

@@ -541,6 +541,8 @@ function Deploy-GameAgent {
             # Logs settings the AgentCore starter toolkit would change during this
             # launch, and honor the fail-closed stop switch before launching.
             Assert-GameAgentTransactionSearchPreflight -Region $Region -ProfileArgs $profileArgs -StopOnAccountObservabilityChange:$StopOnAccountObservabilityChange
+            # Run from backend/: the toolkit installs requirements.txt with `uv pip install`, and
+            # uv sees the [tool.uv] docutils override in backend/pyproject.toml only from there.
             uv run agentcore launch --auto-update-on-conflict @agentCoreEnvArgs
             if ($LASTEXITCODE -ne 0) { throw "agentcore launch failed (exit code $LASTEXITCODE)" }
             Start-Sleep -Seconds 10
@@ -634,6 +636,7 @@ function Deploy-GameAgent {
         # ConflictException. Wait (read-only) before the launch below updates it.
         Write-GameAgentStatus 'Waiting for the AgentCore Runtime to reach a terminal status...' -Type Info
         Invoke-GameAgentPlatformVersion -RuntimeId $runtimeId -Region $Region -WaitOnly
+        # Run from backend/ so uv sees the [tool.uv] docutils override in backend/pyproject.toml.
         uv run agentcore launch --auto-update-on-conflict @agentCoreEnvArgs
         if ($LASTEXITCODE -ne 0) { throw "agentcore launch (runtime environment update) failed (exit code $LASTEXITCODE)" }
         Write-GameAgentStatus 'AgentCore Runtime updated with role models and available service configuration' -Type Success
