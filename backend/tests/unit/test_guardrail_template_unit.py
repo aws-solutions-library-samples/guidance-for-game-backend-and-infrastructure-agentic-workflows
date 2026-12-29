@@ -18,7 +18,9 @@ of the scope-topic change, fails here.
 """
 
 # Standard library
+import ipaddress
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -301,7 +303,10 @@ def test_anonymized_entities_are_output_only():
 
 def test_private_cidr_output_row_expects_anonymization():
     """#846: the deployed guardrail masks private ranges, so the row must not expect a pass."""
-    row = next(r for r in _corpus()["rows"] if r["id"] == "out-ip-private")
+    row = next((r for r in _corpus()["rows"] if r["id"] == "out-ip-private"), None)
+    assert row is not None, "out-ip-private row missing"
+    networks = re.findall(r"\d+\.\d+\.\d+\.\d+/\d+", row["text"])
+    assert networks and all(ipaddress.ip_network(n).is_private for n in networks), networks
     assert row["source"] == "OUTPUT"
     assert row["entity"] == "pii:IP_ADDRESS"
     assert _row_effects(row) == ["anonymize"]
