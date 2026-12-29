@@ -55,6 +55,8 @@ Describe 'GameAgent Module' {
             'Resolve-GameAgentPlatformVersion'
             'Invoke-GameAgentPlatformVersion'
             'ConvertTo-GameAgentFrontendUrl'
+            'Get-GameAgentFrontendImageTag'
+            'Set-GameAgentAlbIdleTimeout'
             'Initialize-GameAgentServiceLinkedRole'
             'Initialize-GameAgentDynamoDbKmsKey'
             'Assert-GameAgentTeardownRegion'

@@ -684,8 +684,19 @@ function Deploy-GameAgent {
 
             $ecrPassword = Invoke-Aws ecr get-login-password --region $Region
             $ecrPassword | docker login --username AWS --password-stdin $frontendEcrRepo
-            docker build --platform linux/amd64 -t "${frontendEcrRepo}:latest" .
+            if ($LASTEXITCODE -ne 0) { throw 'docker login failed for the frontend ECR repository' }
+            # Push under :latest and a unique per-deploy tag (same format as
+            # deploy.sh). The unique tag is the frontend stack's ImageTag: with a
+            # constant tag the stack parameters never change and ECS Express keeps
+            # running the task it resolved at first deploy.
+            $frontendImageTag = Get-GameAgentFrontendImageTag -RepoRoot $repoRoot
+            docker build --platform linux/amd64 -t "${frontendEcrRepo}:latest" -t "${frontendEcrRepo}:$frontendImageTag" .
+            if ($LASTEXITCODE -ne 0) { throw 'docker build failed for the frontend image' }
             docker push "${frontendEcrRepo}:latest"
+            if ($LASTEXITCODE -ne 0) { throw 'docker push failed for the frontend :latest tag' }
+            docker push "${frontendEcrRepo}:$frontendImageTag"
+            if ($LASTEXITCODE -ne 0) { throw "docker push failed for the frontend tag $frontendImageTag" }
+            Write-Host "   Frontend image tag: $frontendImageTag"
             Write-GameAgentStatus 'Frontend container pushed' -Type Success
 
             # Step 6b: SBOM generation
@@ -719,6 +730,7 @@ function Deploy-GameAgent {
             -Params @(
                 "ProjectName=$ProjectName",
                 "RuntimeId=$runtimeId",
+                "ImageTag=$frontendImageTag",
                 "TenantId=$tenantId",
                 "WorkspaceId=$workspaceId"
             )
@@ -736,6 +748,17 @@ function Deploy-GameAgent {
         Write-GameAgentStatus 'Step 8: Deploying security infrastructure...' -Type Info
         $frontendAlbArn = Get-StackOutput "$ProjectName-frontend" 'LoadBalancerArn'
         Write-Host "   ALB ARN: $frontendAlbArn"
+
+        # Raise the ALB idle timeout above the agent wall-clock budget (190s, as in
+        # deploy.sh). At the 60s default the ALB severs long multi-specialist runs
+        # and the user sees neither an answer nor an error (#250). Idempotent.
+        if ($frontendAlbArn -and $frontendAlbArn -ne 'None') {
+            Write-Host '   Setting ALB idle timeout to 190s (default 60s severs long agent runs)...'
+            $invokeAwsForElb = New-GameAgentAwsInvoker -ProfileArgs $profileArgs -Label 'AWS ELB command'
+            $appliedIdleTimeout = Set-GameAgentAlbIdleTimeout -LoadBalancerArn $frontendAlbArn -Region $Region `
+                -InvokeAws $invokeAwsForElb -TimeoutSeconds 190
+            Write-Host "   ALB idle timeout applied: $appliedIdleTimeout s"
+        }
 
         Deploy-Stack -StackName "$ProjectName-security" `
             -TemplateFile (Join-Path $infraPath '05-security-infrastructure.yaml') `
