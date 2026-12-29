@@ -43,6 +43,204 @@ credentials.
   holds the tag is detected only at publish time. Run a dry run, inspect the
   artifacts, then dispatch again with `dry_run: false`.
 
+## Release sequence
+
+Follow these steps in order on the release's tracking issue. They include what
+publishing `v0.1.0` taught us.
+
+1. **Plan the approver.** Publishing needs a second maintainer. The `release`
+   environment prevents self-review, so the maintainer who dispatches the
+   workflow cannot approve its publish job. That holds only while
+   administrators cannot bypass the environment's protection rule, which the
+   workflow cannot read: confirm it by hand (see "Before-first-run checklist")
+   and record the result on the tracking issue for every release, because the
+   setting can change between releases. Name the approving maintainer on the
+   tracking issue before the freeze starts. The approver must be neither the
+   maintainer who dispatches the workflow nor the author of the evidence
+   comment, so that someone other than the person attesting to the deployment
+   and teardown reviews it. The workflow enforces only the dispatcher
+   separation; the evidence-author separation is a maintainer rule that no code
+   checks.
+2. **Freeze `main`.** The freeze criterion is that **no other pull request
+   merges into `main` during the freeze**. It is not that every open pull
+   request is merged or closed. List the pull requests that stay open on the
+   tracking issue, and turn off auto-merge on them, including Dependabot
+   auto-merge. The freeze lasts until the published release passes step 10.
+   The workflow requires the dispatched commit to equal `main` HEAD, and checks
+   that again just before it writes the tag, so any merge during the freeze
+   invalidates the evidence.
+3. **Check open P0 and P1 issues.** The `p0_p1_closed_or_waived` gate covers
+   every open P0 and P1 issue **except the release's own tracking issues**,
+   which can close only when the release is published. A release tracking issue
+   is one that the parent release issue names as a tracking issue for this
+   release before the freeze starts; the evidence comment must be posted on
+   one of them. A tracking issue tracks release work; a defect report is never
+   a tracking issue, whatever the parent issue says. No other issue is exempt,
+   including an open P0 or P1 issue that holds an evidence comment. Close or
+   waive every other one; a waiver names its public issue in `waivers`. List
+   each exempted tracking issue in the evidence comment's prose with the reason
+   it is a tracking issue, and the approver confirms that none is a defect. No
+   code reads issues or labels, and no code checks which issue holds the
+   evidence comment: the validator accepts any `pass` or `waived` value and any
+   issue in this repository. The whole gate is the maintainer's attestation.
+4. **Merge the release-notes pull request.** Its merge commit is the release
+   commit: the workflow requires `docs/releases/<tag>.md` at the dispatched
+   commit, and that commit must equal `main` HEAD. The notes therefore **cannot
+   name the release commit**. Refer to it through the tag,
+   `release-manifest.json` and the evidence comment instead. For the same
+   reason the notes cannot report a validation that has not happened yet: they
+   name the **planned** validation Region, and the evidence comment records
+   what happened there.
+5. **Wait for the push run on the release commit.** The merge starts a `push`
+   run of the required checks on the release commit. The workflow reads the
+   **latest** non-skipped run of each required check on that commit (see
+   "Required checks"), so a push run that is still in progress fails validation
+   even when the merge-queue run on the same commit already passed. Wait until
+   the push run completes successfully before any dispatch, dry or not.
+   Scheduled runs on `main` HEAD count too: the weekday 15:00 UTC run of
+   `.github/workflows/test.yml` executes the required `vulnerability-scan` job
+   (only its other jobs are skipped on `schedule`), and that run becomes the
+   latest. If it is still running, or fails because a new advisory matches, both
+   validation and the publish-time recheck fail. Dispatch, and approve the
+   publish job, outside that window, and recheck the latest run if the approval
+   wait spans one.
+6. **Take an account inventory, then deploy and validate.** Choose the
+   deployment Region and `export AWS_REGION` to it before anything else:
+   `scripts/deploy.sh` and `scripts/teardown.sh` use `AWS_REGION` and otherwise
+   default to `us-west-2`, and neither reads the profile's configured Region.
+   Pass `--region "$AWS_REGION"` to every inventory command, because a plain
+   `aws` command uses the profile's Region instead. Before deploying, record an
+   inventory of the validation account. In the deployment Region, cover every
+   resource category the templates in `infrastructure/cloudformation/` and the
+   deploy scripts create:
+   - the `game-agent-*` CloudFormation stacks;
+   - AgentCore runtimes and memories, and the CodeBuild projects that
+     `agentcore launch` creates;
+   - Bedrock Knowledge Bases and their data sources, Guardrails, and managed
+     prompts;
+   - S3 buckets (including the retained access-logs bucket and the AgentCore
+     source bucket), and S3 Vectors vector buckets and indexes, which are a
+     separate API from S3;
+   - ECR repositories, the ECS Express service, the Cognito user pool, the
+     DynamoDB table, the WAF web ACL, the CloudTrail trail, the SNS topic, and
+     KMS keys and aliases;
+   - the resources ECS Express provisions for the service outside the
+     templates: the ECS cluster, the Application Load Balancer with its
+     listeners and target groups, its security groups, and its Application
+     Auto Scaling targets and policies;
+   - CloudWatch log groups and alarms, and the CloudWatch Logs delivery
+     sources, delivery destinations and deliveries that `scripts/deploy.sh`
+     creates for runtime traces.
+
+   As a catch-all for categories this list misses, also compare
+   `aws resourcegroupstaggingapi get-resources --region "$AWS_REGION"`; it
+   lists only tagged resources, so it supplements the list rather than
+   replacing it. IAM is global, so a Region-scoped inventory misses it: also
+   list **all** IAM roles (`aws iam list-roles`), not only the `game-agent-*`
+   ones, because the deployment and the services it uses can create roles with
+   other names. Keep inventories off public issues and comments, because they
+   hold account IDs and ARNs; keep them in a private location that the
+   approver can read, and record only the result and the Region in public.
+   Then deploy the exact release commit to an isolated non-production account
+   with `scripts/deploy.sh` and run every gate in "Evidence comment format".
+7. **Tear down and verify the account (required).** Before the evidence comment
+   is posted, tear the validation deployment down **in its deployment Region**
+   with [`scripts/teardown.sh`](../scripts/teardown.sh) (or its wrapper
+   `./teardown-all.sh`) under the same exported `AWS_REGION`, or with
+   `Remove-GameAgent -Region <region>`, whose `-Region` also defaults to
+   `us-west-2`. Then take the inventory again, including the IAM role list,
+   and compare it with the one from step 6. **The inventory comparison is the
+   pass condition, not the teardown script's exit status or summary.** Every
+   resource the deployment added must be gone. A KMS key in `PendingDeletion`
+   counts as removed only while it stays in that state, because KMS deletes a
+   key only after its waiting period and a cancelled deletion restores it:
+   record its key ID and deletion date in the private inventory. Delete any
+   known leftover (a resource teardown misses that has an open public issue)
+   by hand, verify that it is gone, and name its issue in the evidence
+   comment. Only these items may remain:
+   - the account-wide observability resources that `scripts/teardown.sh`
+     preserves and names in its summary: the `/aws/spans` and
+     `/aws/spans/default` log groups, the CloudWatch Transaction Search
+     configuration, and the X-Ray resource policies, when the deployment
+     created or used them;
+   - the AWS-managed `AWSServiceRoleForECS` service-linked role, which the
+     deployment creates only when the account lacks it and which other ECS
+     workloads share.
+
+   Every other log group the deployment created must be gone. If validation or
+   teardown finds an issue that must appear under "Known issues" in the notes,
+   or the validation used a Region other than the one the notes name, merge a
+   notes fix. That merge is a new release commit, so redo steps 5 to 8 on it.
+   `v0.1.0` skipped this step before publishing; the teardown run after
+   publication found
+   [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854):
+   the teardown script replaced an exported `AWS_REGION` with the profile's
+   configured Region, tore down there, and reported success while the
+   deployment's stacks stayed up in their own Region. `main` has since fixed
+   that script; the inventory comparison catches the same class of failure.
+8. **Post the evidence comment.** Post it after the release-notes merge, because
+   its `commit` must name the release commit. State the validated Region (the
+   one the notes name) and the teardown and account-verification result in the
+   comment's prose outside the ` ```json ` block. Teardown is a required
+   checklist item rather than a schema gate: `gbaw.release-evidence.v1` rejects
+   unknown keys, so a schema gate would need a new schema version. **Accepted
+   risk:** the teardown attestation is evidence prose that the manifest digest
+   does not bind. The evidence digest in `release-manifest.json` covers only the
+   ` ```json ` block, so the prose can be edited or removed after validation
+   without failing the publish-time recheck, and the published manifest does not
+   show that teardown happened. Any user with write access can edit another
+   user's issue comment, and the comment's edit history is the only trace. The
+   approver's record in step 9 is the mitigation until a versioned evidence
+   schema with a teardown gate replaces it.
+9. **Dry run, then publish.** Dispatch with `dry_run: true`, inspect the
+   artifacts, then dispatch with `dry_run: false`. Before approving the publish
+   job, the maintainer from step 1 reviews the evidence comment, the private
+   before and after inventories (not only the comment's summary of them), and
+   the dry-run artifacts. That maintainer records the review on the tracking
+   issue, restating the validated Region and the teardown result and recording
+   the evidence comment's `updated_at` value and the SHA-256 of its full body,
+   so a later edit of the prose is detectable. Then that maintainer approves
+   the publish job.
+10. **Verify the published release.** Pin the repository with `-R`, so a clone
+    of a fork does not verify the fork, and check every asset. Set `TAG` to the
+    published tag and `COMMIT` to the `commit` in the evidence comment's
+    ` ```json ` block. Save the commands as a script and run it with `bash`, so
+    that `set -e` stops the script, not your interactive shell, at the first
+    failure:
+
+    ```bash
+    set -euo pipefail
+    REPO=aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows
+    TAG=v0.0.0   # replace with the published tag
+    COMMIT=0000000000000000000000000000000000000000   # replace with the release commit
+    gh release verify "$TAG" -R "$REPO"
+    test "$(gh release view "$TAG" -R "$REPO" --json assets -q '[.assets[].name] | sort | join(" ")')" \
+        = "SHA256SUMS backend-sbom.spdx.json frontend-sbom.spdx.json release-manifest.json"
+    DIR=$(mktemp -d)
+    gh release download "$TAG" -R "$REPO" -D "$DIR"
+    cd "$DIR"
+    sha256sum -c SHA256SUMS
+    for f in release-manifest.json backend-sbom.spdx.json frontend-sbom.spdx.json SHA256SUMS; do
+        gh release verify-asset "$TAG" "$f" -R "$REPO"
+    done
+    python3 - "$TAG" "$COMMIT" <<'EOF'
+    import json, sys
+    m = json.load(open("release-manifest.json"))
+    assert (m["tag"], m["commit"]) == (sys.argv[1], sys.argv[2]), (m["tag"], m["commit"])
+    EOF
+    git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}"
+    ```
+
+    `gh release verify` checks the release's attestation, and
+    `gh release verify-asset` checks each downloaded asset against it. GitHub
+    creates that attestation only for an immutable release (see "Build
+    provenance and attestation"). The asset-name check confirms that exactly
+    the four allowlisted files are attached, because `sha256sum -c` checks only
+    the files `SHA256SUMS` lists. The `git ls-remote` output must show the
+    annotated tag object on `refs/tags/<tag>` and `COMMIT` on the peeled
+    `refs/tags/<tag>^{}` line (step 2 of "Manual recovery"). If any check
+    fails, follow "A read-back failed after publication".
+
 ## Dispatch inputs
 
 | Input | Meaning |
@@ -91,7 +289,11 @@ rejected. The comment is run through the repository public-content scanner, the
 match the comment's issue, and the comment author must have **write permission
 or higher** on this repository (not merely be an org member or read-only
 collaborator). These gates correspond to the release gate in the parent release
-issue.
+issue. Teardown and account verification (the "Tear down and verify the
+account" step of "Release sequence") is also required before the comment is
+posted; it is recorded in the comment's prose, not in the schema, so the
+manifest's evidence digest does not bind it (an accepted risk; see the "Post
+the evidence comment" step).
 
 ## Required checks
 
@@ -103,8 +305,11 @@ read) at validation time, so a renamed or newly added required check is enforced
 automatically rather than from a hardcoded list. Each context's runs are read
 across **all pages** (`per_page=100`), ordered by `started_at` (then
 `completed_at`, then `id`); runs with a `skipped` conclusion (which a scheduled
-workflow run records on the same commit) are ignored when choosing the latest
-run. The newest non-skipped run must be **completed and successful**, so neither
+workflow run records on the same commit for each job it skips) are ignored when
+choosing the latest run. A job that a scheduled run does execute, such as
+`vulnerability-scan` in `.github/workflows/test.yml`, records a real conclusion,
+so that scheduled run can become the latest (see the "Wait for the push run on
+the release commit" step of "Release sequence"). The newest non-skipped run must be **completed and successful**, so neither
 many newer scheduled skips nor a newer, still-in-progress rerun of a required
 check can let an older success stand in for the current state. A run must carry
 a present `head_sha` equal to the release commit and a present `app.id` matching

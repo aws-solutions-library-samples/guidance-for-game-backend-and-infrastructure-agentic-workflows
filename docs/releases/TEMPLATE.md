@@ -11,6 +11,12 @@ run through the public-content scanner.
 Write only reviewed public facts. Use synthetic identifiers; never include
 account IDs, ARNs, endpoints, or internal hostnames.
 
+The merge of the pull request that adds these notes is the release commit, so
+the notes cannot name that commit. Refer to it through the tag,
+`release-manifest.json` and the deployed-validation evidence comment, which is
+posted after the merge. Follow "Release sequence" in
+[`docs/RELEASING.md`](../RELEASING.md).
+
 ## Defaults
 
 What the default deployment creates and, importantly, what it does not. State
@@ -30,7 +36,13 @@ that was waived for this release and link its waiver issue.
 ## Compatibility
 
 The public compatibility and support contract for this pre-1.0 series: supported
-regions, models, and any breaking changes relative to the previous tag.
+regions, models, and any breaking changes relative to the previous tag. Name the
+planned validation Region, the one where the release commit will be deployed,
+validated and torn down. These notes merge before that validation, so they
+cannot report its result; the evidence comment records it and must name the
+same Region. If validation moves to another Region, or finds an issue that must
+be listed under known issues, fix these notes. That fix is a new release
+commit, so the validation is redone on it.
 
 ## Deployment
 

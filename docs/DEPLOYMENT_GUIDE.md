@@ -883,25 +883,32 @@ PowerShell Step 3 — Delete (explicit, opt-in). Nothing is deleted until you ru
 
 ## Teardown
 
-**v0.1.0 Bash teardown uses the active AWS profile's configured Region.**
-It can report success after a partial teardown if that Region differs from
-the deployed Region. Select the profile used for the deployment and export
-the actual deployment Region so the teardown helpers also receive it. Verify
-the account with `aws sts get-caller-identity` before confirming deletion.
+**Teardown uses the same Region selector as deployment:** `scripts/teardown.sh`
+(and its wrapper `./teardown-all.sh`) uses an exported `AWS_REGION` and
+otherwise defaults to `us-west-2`. It does not read `AWS_DEFAULT_REGION` or the
+profile's configured Region. `Remove-GameAgent -Region` also defaults to
+`us-west-2`. Select the profile used for the deployment, export the deployment
+Region, and verify the account with `aws sts get-caller-identity` before
+confirming deletion.
 
 ```bash
 export AWS_PROFILE=default   # replace with the deployment profile
 export AWS_REGION=us-west-2  # replace with the deployed Region
-if aws sts get-caller-identity && [ "$(aws configure get region --profile "$AWS_PROFILE")" = "$AWS_REGION" ]; then
+if aws sts get-caller-identity; then
     ./teardown-all.sh
 else
-    echo "Check the deployment profile, credentials, and configured Region before teardown."
+    echo "Check the deployment profile and credentials before teardown."
 fi
 ```
 
 After teardown, verify the deployment's stacks and AgentCore resources in that
-account and Region. The v0.1.0 behavior is tracked in [#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854).
-The proposal for shared Region precedence is [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
+account and Region. The `v0.1.0` teardown script instead replaced an exported
+`AWS_REGION` with the profile's configured Region and could report success
+after a partial teardown; that was
+[#854](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/854),
+fixed on `main`. If you tear down a `v0.1.0` checkout, make the profile's
+configured Region equal the deployment Region first. The proposal for shared
+Region precedence is [#862](https://github.com/aws-solutions-library-samples/guidance-for-game-backend-and-infrastructure-agentic-workflows/issues/862).
 
 **Warning**: This action is irreversible. All data in Knowledge Bases will be deleted.
 
