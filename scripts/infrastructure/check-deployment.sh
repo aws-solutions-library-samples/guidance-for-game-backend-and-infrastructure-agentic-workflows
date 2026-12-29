@@ -18,7 +18,8 @@ AGENTCORE_CONFIG="${GBAW_AGENTCORE_CONFIG_FILE:-backend/.bedrock_agentcore.yaml}
 # AWS_REGION, otherwise us-west-2 (#890). AWS_DEFAULT_REGION and the profile's
 # Region are not read, because deploy.sh does not read them either.
 AWS_REGION="${AWS_REGION:-us-west-2}"
-if [[ ! "$AWS_REGION" =~ ^[a-z]{2}(-[a-z]+)+-[0-9]$ ]]; then
+REGION_PATTERN='^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$'
+if [[ ! "$AWS_REGION" =~ $REGION_PATTERN ]]; then
     echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
     exit 2
 fi
@@ -60,6 +61,21 @@ check_deployment() {
     return 0
 }
 
+# Explain a missing deployment on stderr (#890). A runtime ARN in the local
+# AgentCore config that names another Region points at the Region to export;
+# otherwise the AWS call itself may have failed (profile, credentials, access).
+explain_missing_deployment() {
+    local config_region=""
+    if [ -f "$AGENTCORE_CONFIG" ]; then
+        config_region=$(yq eval '.agents.gameagentruntime.bedrock_agentcore.agent_arn' "$AGENTCORE_CONFIG" 2>/dev/null | cut -d: -f4)
+    fi
+    if [[ "$config_region" =~ $REGION_PATTERN ]] && [ "$config_region" != "$AWS_REGION" ]; then
+        echo "The AgentCore config was deployed to Region ${config_region}; export AWS_REGION=${config_region} and retry." >&2
+    else
+        echo "If the deployment is in Region ${AWS_REGION}, check AWS_PROFILE and credentials: the AWS call may have failed." >&2
+    fi
+}
+
 # Function to get deployment URLs
 get_deployment_urls() {
     if [ ! -f "$AGENTCORE_CONFIG" ]; then
@@ -99,6 +115,7 @@ case "${1:-check}" in
             exit 0
         else
             echo -e "${RED}❌ No deployment found in Region ${AWS_REGION}${NC}"
+            explain_missing_deployment
             exit 1
         fi
         ;;
@@ -108,6 +125,7 @@ case "${1:-check}" in
         else
             echo "DEPLOYED=false"
             echo "No deployment found in Region ${AWS_REGION}" >&2
+            explain_missing_deployment
             exit 1
         fi
         ;;
@@ -123,6 +141,7 @@ case "${1:-check}" in
             echo -e "${BLUE}🌍 Region: $AWS_REGION${NC}"
         else
             echo -e "${RED}❌ Stack Status: NOT DEPLOYED in Region ${AWS_REGION}${NC}"
+            explain_missing_deployment
             echo -e "${YELLOW}💡 Run ./deploy-all.sh to deploy${NC}"
         fi
         ;;

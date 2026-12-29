@@ -29,16 +29,34 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # Same Region selection as scripts/deploy.sh: an exported AWS_REGION, otherwise
 # us-west-2 (#890). The profile's Region is not read, because deploy.sh ignores it.
 AWS_REGION="${AWS_REGION:-us-west-2}"
+if [[ ! "$AWS_REGION" =~ ^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$ ]]; then
+  echo "ERROR: invalid AWS_REGION: $AWS_REGION" >&2
+  exit 2
+fi
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 LOOKBACK_HOURS=24
 RUNTIME_ID=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --runtime-id) RUNTIME_ID="$2"; shift 2 ;;
-    --lookback-hours) LOOKBACK_HOURS="$2"; shift 2 ;;
+    --runtime-id|--lookback-hours)
+      if [ $# -lt 2 ]; then
+        echo "Missing value for $1" >&2
+        exit 2
+      fi
+      if [ "$1" = "--runtime-id" ]; then RUNTIME_ID="$2"; else LOOKBACK_HOURS="$2"; fi
+      shift 2
+      ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+# LOOKBACK_HOURS is used in shell arithmetic, which evaluates variable contents
+# as expressions; accept only a plain integer from 1 to 720 (30 days).
+if [[ ! "$LOOKBACK_HOURS" =~ ^[0-9]{1,3}$ ]] || [ "$LOOKBACK_HOURS" -lt 1 ] || [ "$LOOKBACK_HOURS" -gt 720 ]; then
+  echo "ERROR: --lookback-hours must be an integer from 1 to 720" >&2
+  exit 2
+fi
 
 if [ -z "$RUNTIME_ID" ]; then
   YAML="$PROJECT_ROOT/backend/.bedrock_agentcore.yaml"

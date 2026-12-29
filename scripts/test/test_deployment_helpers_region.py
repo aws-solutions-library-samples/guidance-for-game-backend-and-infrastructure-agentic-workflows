@@ -42,7 +42,8 @@ RUNTIME_ARN = f"arn:aws:bedrock-agentcore:eu-west-1:123456789012:runtime/{RUNTIM
 
 # Offline aws stub. It records every call, and the Region variables it saw in a
 # parallel log, and answers a profile Region lookup from STUB_CONFIGURED_REGION.
-# Every other call succeeds unless STUB_AWS_FAIL is set.
+# Every other call succeeds unless STUB_AWS_FAIL is set. When STUB_DEPLOYED_REGION
+# is set, the runtime exists only in that Region.
 AWS_STUB = """#!/bin/bash
 printf '%s\\n' "$*" >> "$STUB_AWS_LOG"
 printf '%s %s\\n' "${AWS_REGION-<unset>}" "${AWS_DEFAULT_REGION-<unset>}" >> "$STUB_AWS_ENV_LOG"
@@ -55,6 +56,22 @@ if [ "$1 $2" = "configure get" ]; then
         exit 0
     fi
     exit 1
+fi
+if [ "$1 $2" = "bedrock-agentcore-control get-agent-runtime" ] && [ -n "$STUB_DEPLOYED_REGION" ]; then
+    previous=""
+    for argument in "$@"; do
+        if [ "$previous" = "--region" ] && [ "$argument" != "$STUB_DEPLOYED_REGION" ]; then
+            exit 254
+        fi
+        previous="$argument"
+    done
+fi
+if [ "$1 $2" = "logs filter-log-events" ]; then
+    case " $* " in
+        *" --log-stream-names "*) printf '%s\\n' '[{"timestamp": 1700000000000, "body": "example"}]' ;;
+        *) printf '%s\\n' '[]' ;;
+    esac
+    exit 0
 fi
 if [ "$1 $2" = "cloudformation describe-stacks" ]; then
     printf '%s\\n' ga-example.ecs.eu-west-1.on.aws
@@ -127,6 +144,7 @@ class _StubbedCase(unittest.TestCase):
                 "STUB_AWS_ENV_LOG": str(self.aws_env_log),
                 "STUB_CONFIGURED_REGION": "",
                 "STUB_AWS_FAIL": "",
+                "STUB_DEPLOYED_REGION": "",
             }
         )
         env.update(overrides)
@@ -194,10 +212,33 @@ class CheckDeploymentRegionTests(_StubbedCase):
                     )
 
     def test_a_deployment_in_another_region_is_detected(self) -> None:
-        result = self.run_check("urls", {"AWS_REGION": "eu-west-1"})
+        deployed = {"STUB_DEPLOYED_REGION": "eu-west-1"}
+        result = self.run_check("urls", {"AWS_REGION": "eu-west-1", **deployed})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("DEPLOYED=true", result.stdout)
         self.assertIn(f"RUNTIME_ID={RUNTIME_ID}", result.stdout)
+        # The same runtime is not found from the default Region.
+        self.assertEqual(self.run_check("urls", deployed).returncode, 1)
+
+    def test_a_missing_deployment_points_at_the_configured_region(self) -> None:
+        # The stub config's runtime ARN names eu-west-1.
+        for mode in ("check", "urls", "status"):
+            with self.subTest(mode=mode):
+                result = self.run_check(mode, {"STUB_DEPLOYED_REGION": "eu-west-1"})
+                self.assertIn("export AWS_REGION=eu-west-1", result.stderr)
+
+    def test_a_failed_lookup_in_the_configured_region_mentions_credentials(self) -> None:
+        result = self.run_check("check", {"AWS_REGION": "eu-west-1", "STUB_AWS_FAIL": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("check AWS_PROFILE and credentials", result.stderr)
+        self.assertNotIn("export AWS_REGION=", result.stderr)
+
+    def test_region_names_outside_the_commercial_pattern_are_accepted(self) -> None:
+        for region in ("us-gov-west-1", "cn-north-1", "us-isob-east-1", "eusc-de-east-1"):
+            with self.subTest(region=region):
+                result = self.run_check("check", {"AWS_REGION": region})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.regions_passed_to_aws(), {region})
 
     def test_no_region_is_hardcoded(self) -> None:
         self.assertNotIn("--region us-west-2", CHECK_DEPLOYMENT.read_text(encoding="utf-8"))
@@ -285,6 +326,101 @@ class ValidateDeploymentRegionTests(_StubbedCase):
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("invalid AWS_REGION", result.stderr)
         self.assertEqual(self.aws_calls(), [])
+
+    def test_the_output_names_the_region(self) -> None:
+        result = self.run_validate({"AWS_REGION": "eu-west-1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Region: eu-west-1", result.stdout)
+
+    def test_failed_checks_reach_the_summary_and_name_the_region(self) -> None:
+        result = self.run_validate({"AWS_REGION": "eu-west-1", "STUB_AWS_FAIL": "1"})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Results:", result.stdout)
+        self.assertIn("Region eu-west-1", result.stderr)
+
+    def test_a_first_failure_after_passing_checks_does_not_abort_the_run(self) -> None:
+        # Every stack passes, so FAIL is still 0 when the missing AgentCore
+        # config is counted; a bare ((FAIL++)) would end the run there.
+        (self.tree / "backend" / ".bedrock_agentcore.yaml").unlink()
+        result = self.run_validate({})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(".bedrock_agentcore.yaml not found", result.stdout)
+        self.assertIn("Results:", result.stdout)
+        self.assertIn("1 failed", result.stdout)
+
+    def test_no_bare_counter_increment_remains(self) -> None:
+        text = VALIDATE_DEPLOYMENT.read_text(encoding="utf-8")
+        for counter in ("PASS", "FAIL", "WARN"):
+            with self.subTest(counter=counter):
+                self.assertNotIn(f"(({counter}++))", text)
+
+
+# Stands in for `uv run python` (the classifier) so check-exporter-auth.sh runs
+# offline. It reads nothing and reports a clean result.
+UV_STUB = """#!/bin/bash
+cat > /dev/null
+echo 'ADOT exporter auth: OK'
+"""
+
+
+class CheckExporterAuthRegionTests(_StubbedCase):
+    """The real check-exporter-auth.sh sends its log queries to deploy.sh's Region."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        _write_executable(self.bin_dir / "uv", UV_STUB)
+
+    def run_exporter(self, overrides: dict[str, str], *arguments: str) -> subprocess.CompletedProcess[str]:
+        self.reset_logs()
+        return subprocess.run(
+            ["bash", str(CHECK_EXPORTER_AUTH), "--runtime-id", RUNTIME_ID, *arguments],
+            cwd=self.tree,
+            env=self.env(overrides),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_every_log_query_uses_the_exported_region_or_us_west_2(self) -> None:
+        for description, overrides in ENVIRONMENTS:
+            expected = overrides.get("AWS_REGION", "us-west-2")
+            with self.subTest(environment=description):
+                result = self.run_exporter(overrides)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                # The exporter-stream query, then one cold-start window query.
+                self.assertEqual(len(self.aws_calls()), 2, self.aws_calls())
+                self.assertEqual(self.regions_passed_to_aws(), {expected})
+                self.assertEqual(self.unreachable_region_calls(expected), [])
+
+    def test_a_malformed_region_is_rejected_before_any_aws_call(self) -> None:
+        for region in ("eu-west-1; true", "--debug"):
+            with self.subTest(region=region):
+                result = self.run_exporter({"AWS_REGION": region})
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("invalid AWS_REGION", result.stderr)
+                self.assertEqual(self.aws_calls(), [])
+
+    def test_lookback_hours_must_be_a_bounded_integer(self) -> None:
+        marker = self.root / "injected"
+        for value in ("0", "721", "2x", f"BASH_VERSINFO[$(touch {marker})0]"):
+            with self.subTest(value=value):
+                result = self.run_exporter({}, "--lookback-hours", value)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("--lookback-hours", result.stderr)
+                self.assertEqual(self.aws_calls(), [])
+                self.assertFalse(marker.exists(), "the value was evaluated as shell code")
+
+    def test_an_option_without_a_value_is_rejected(self) -> None:
+        result = subprocess.run(
+            ["bash", str(CHECK_EXPORTER_AUTH), "--lookback-hours"],
+            cwd=self.tree,
+            env=self.env({}),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Missing value", result.stderr)
 
 
 class HelperSelectorAgreementTests(_StubbedCase):

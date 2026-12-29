@@ -17,7 +17,7 @@ resolve_game_agent_deployment_targets() {
 
     unset FRONTEND_URL RUNTIME_ID RUNTIME_ARN AGENTCORE_RUNTIME_ID AGENTCORE_RUNTIME_ARN
 
-    if ! "$project_root/scripts/infrastructure/check-deployment.sh" check >/dev/null 2>&1; then
+    if ! "$project_root/scripts/infrastructure/check-deployment.sh" check >/dev/null; then
         return 1
     fi
 
