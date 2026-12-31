@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 # Standard library
+import re
 import threading
 import time
 import uuid
@@ -10,12 +11,12 @@ from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, Callable, cast
+from typing import Any, Callable, Sequence, TypeVar, cast
 
 # Third-party packages
 import boto3
 from cachetools import TTLCache
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from strands import tool
 
 # Local modules
@@ -43,6 +44,55 @@ _SUPPORTED_METRICS = frozenset(
         "UnblendedCost",
     }
 )
+
+
+# Fixed registry of the canonical Cost Explorer SERVICE values a report may be
+# scoped to, with the short label shown for each. A report or selection may name
+# only these values in its scope, so a stored scope can never carry free text,
+# control characters or markdown into the rendered report.
+_SCOPE_SERVICE_LABELS: dict[str, str] = {
+    "Amazon Elastic Container Service for Kubernetes": "EKS",
+    "Amazon GameLift": "GameLift",
+}
+
+# Fixed sentences naming related spend a scoped report leaves out, keyed by the
+# canonical service. EKS bills only the control plane under its own service.
+_SCOPE_EXCLUSION_NOTES: dict[str, str] = {
+    "Amazon Elastic Container Service for Kubernetes": (
+        "EKS node compute (EC2 or Fargate), storage and load balancers bill under other services "
+        "and are not included."
+    ),
+    "Amazon GameLift": (
+        "GameLift FleetIQ game server groups run on EC2 instances that bill under EC2 and are not included."
+    ),
+}
+
+
+_ScopeT = TypeVar("_ScopeT", bound=Sequence[str])
+
+# A Cost Explorer monetary unit is a three-letter currency code. The unit is
+# rendered into the report, so anything else is rejected before it can change
+# the report's Markdown.
+_CURRENCY_CODE = re.compile(r"[A-Z]{3}")
+
+
+def _validate_currency(value: str) -> str:
+    if not _CURRENCY_CODE.fullmatch(value):
+        raise ValueError("currency must be a three-letter currency code")
+    return value
+
+
+def _validate_scope_services(value: _ScopeT | None) -> _ScopeT | None:
+    """Accept only ``None`` or a short, distinct list of registered service names."""
+    if value is None:
+        return None
+    if not value or len(value) > len(_SCOPE_SERVICE_LABELS):
+        raise ValueError("a service scope must name between one and all registered services")
+    if len(set(value)) != len(value):
+        raise ValueError("a service scope must not repeat a service")
+    if any(service not in _SCOPE_SERVICE_LABELS for service in value):
+        raise ValueError("a service scope may name only registered services")
+    return value
 
 
 class _ReportModel(BaseModel):
@@ -89,6 +139,24 @@ class CostReport(_ReportModel):
     other_services_raw_total: str = Field(alias="otherServicesRawTotal")
     other_services_total: str = Field(alias="otherServicesTotal")
     validation: CostReportValidation
+    # Canonical Cost Explorer SERVICE values the query was filtered to, or None
+    # for an account-wide report. Omitted from the payload when None so the
+    # account-wide report contract is unchanged.
+    service_scope: tuple[str, ...] | None = Field(
+        default=None,
+        alias="serviceScope",
+        exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("service_scope")
+    @classmethod
+    def _check_service_scope(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        return _validate_scope_services(value)
+
+    @field_validator("currency")
+    @classmethod
+    def _check_currency(cls, value: str) -> str:
+        return _validate_currency(value)
 
 
 class CostReportSelection(_ReportModel):
@@ -105,6 +173,22 @@ class CostReportSelection(_ReportModel):
     amount: str
     percentage: str
     snapshot_reused: bool = Field(alias="snapshotReused")
+    # Service scope of the source report; omitted when the report is account-wide.
+    service_scope: tuple[str, ...] | None = Field(
+        default=None,
+        alias="serviceScope",
+        exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("service_scope")
+    @classmethod
+    def _check_service_scope(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        return _validate_scope_services(value)
+
+    @field_validator("currency")
+    @classmethod
+    def _check_currency(cls, value: str) -> str:
+        return _validate_currency(value)
 
 
 @dataclass(frozen=True)
@@ -192,11 +276,18 @@ class CapturedCostRendering:
     ``start`` and ``end_inclusive`` are the report period for a rendered report
     or selection, the requested dates for a typed report-creation error, and
     ``None`` for a typed report-reuse error.
+
+    ``account_backed`` is True when the figures come from a whole-account report:
+    an account-wide report, or a selection reused from one. ``is_selection``
+    marks a selection. Callers read these fields to decide on the account-report
+    note; they never infer it from the rendered text.
     """
 
     rendering: str
     start: str | None = None
     end_inclusive: str | None = None
+    account_backed: bool = False
+    is_selection: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +301,80 @@ class CostReportCapture:
     capture_id: str
     token: Token[str | None]
     renderings: list[CapturedCostRendering] = field(default_factory=list, compare=False, hash=False)
+
+
+@dataclass(frozen=True)
+class CostServiceScope:
+    """The AWS services a cost question asked about.
+
+    ``label`` is the short name shown to the user (for example ``EKS``) and
+    ``services`` are the canonical Cost Explorer ``SERVICE`` dimension values
+    the report query is filtered to.
+    """
+
+    label: str
+    services: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        _validate_scope_services(self.services)
+
+
+# Canonical Cost Explorer SERVICE values for the services this guidance scopes.
+EKS_COST_SCOPE = CostServiceScope(label="EKS", services=("Amazon Elastic Container Service for Kubernetes",))
+GAMELIFT_COST_SCOPE = CostServiceScope(label="GameLift", services=("Amazon GameLift",))
+
+# Whether a fresh Cost Explorer report may be created in this request. A turn
+# that names a report ID is a reuse turn: the orchestrator turns fresh reports
+# off unless it also bound a code-owned service scope, so the model cannot answer
+# a scoped follow-up with an unfiltered account report.
+_fresh_reports_allowed: ContextVar[bool] = ContextVar("cost_report_fresh_reports_allowed", default=True)
+
+
+def set_fresh_cost_reports_allowed(allowed: bool) -> Token[bool]:
+    """Allow or refuse fresh Cost Explorer reports for the rest of this request."""
+    return _fresh_reports_allowed.set(allowed)
+
+
+def reset_fresh_cost_reports_allowed(token: Token[bool]) -> None:
+    """Restore the previous setting using a token from :func:`set_fresh_cost_reports_allowed`."""
+    _fresh_reports_allowed.reset(token)
+
+
+# Request-scoped service scope, set by the orchestrator from the user's question
+# and inherited by the nested cost tool call the same way the capture ID is.
+_active_service_scope: ContextVar[CostServiceScope | None] = ContextVar("cost_report_service_scope", default=None)
+
+
+def set_cost_service_scope(scope: CostServiceScope | None) -> Token[CostServiceScope | None]:
+    """Publish the service scope for new cost reports in this request."""
+    return _active_service_scope.set(scope)
+
+
+def reset_cost_service_scope(token: Token[CostServiceScope | None]) -> None:
+    """Restore the previous service scope using a token from :func:`set_cost_service_scope`."""
+    _active_service_scope.reset(token)
+
+
+def combine_cost_service_scopes(scopes: list[CostServiceScope]) -> CostServiceScope | None:
+    """Merge scopes in order into one, or return ``None`` for an account-wide request."""
+    if not scopes:
+        return None
+    services: list[str] = []
+    for scope in scopes:
+        services.extend(service for service in scope.services if service not in services)
+    return CostServiceScope(label=" and ".join(scope.label for scope in scopes), services=tuple(services))
+
+
+def _scope_note(services: Sequence[str]) -> str:
+    """Return the rendered service-scope line for a scoped report or selection."""
+    note = f"**Service scope:** {_scope_label(services)} only ({', '.join(services)}); other account spend is excluded."
+    exclusions = [_SCOPE_EXCLUSION_NOTES[service] for service in services if service in _SCOPE_EXCLUSION_NOTES]
+    return " ".join([note, *exclusions]) + "  "
+
+
+def _scope_label(services: Sequence[str]) -> str:
+    """Return the registry label for a validated service scope."""
+    return " and ".join(_SCOPE_SERVICE_LABELS[service] for service in services)
 
 
 _active_capture_id: ContextVar[str | None] = ContextVar("cost_report_capture_id", default=None)
@@ -239,10 +404,32 @@ def finish_cost_report_capture(capture: CostReportCapture) -> str | None:
     return entries[-1].rendering if entries else None
 
 
-def _capture_authoritative_response(response: str, start: str | None = None, end_inclusive: str | None = None) -> None:
+def _capture_has_rendering() -> bool:
+    """Return whether the active request capture already holds a rendering."""
+    capture_id = _active_capture_id.get()
+    if not capture_id:
+        return False
+    with _capture_lock:
+        return bool(_captured_responses.get(capture_id))
+
+
+def _capture_authoritative_response(
+    response: str,
+    start: str | None = None,
+    end_inclusive: str | None = None,
+    *,
+    account_backed: bool = False,
+    is_selection: bool = False,
+) -> None:
     capture_id = _active_capture_id.get()
     if capture_id:
-        entry = CapturedCostRendering(rendering=response, start=start, end_inclusive=end_inclusive)
+        entry = CapturedCostRendering(
+            rendering=response,
+            start=start,
+            end_inclusive=end_inclusive,
+            account_backed=account_backed,
+            is_selection=is_selection,
+        )
         with _capture_lock:
             _captured_responses.setdefault(capture_id, []).append(entry)
 
@@ -368,6 +555,7 @@ def _build_report(
     end_exclusive: date,
     queried_at: str,
     estimated: bool,
+    service_scope: tuple[str, ...] | None = None,
 ) -> CostReport:
     ranked = _rank_services(raw_services)
     total_raw = sum((item.amount for item in ranked), Decimal("0"))
@@ -445,6 +633,7 @@ def _build_report(
         otherServicesRawTotal=_plain_decimal(other_raw_total),
         otherServicesTotal=_display_decimal(other_display_total, _CENT),
         validation=validation,
+        serviceScope=tuple(service_scope) if service_scope else None,
     )
 
 
@@ -505,6 +694,13 @@ class CostReportService:
         metric: str = "UnblendedCost",
     ) -> CostReportSnapshot:
         started_at = time.perf_counter()
+        if not _fresh_reports_allowed.get():
+            raise CostReportError(
+                "FRESH_COST_REPORT_NOT_ALLOWED",
+                "This request reuses an existing cost report, so no new Cost Explorer report was created. "
+                "Ask for a new report without a report ID.",
+                retryable=False,
+            )
         self._ensure_trusted_scope()
         start, end_inclusive, end_exclusive = _parse_period(start_date, end_date_inclusive)
         if metric not in _SUPPORTED_METRICS:
@@ -520,6 +716,11 @@ class CostReportService:
             "Metrics": [metric],
             "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
         }
+        service_scope = _active_service_scope.get()
+        if service_scope is not None:
+            # Filter in Cost Explorer so only the asked-about services' line
+            # items can reach the report (issue #922).
+            query["Filter"] = {"Dimensions": {"Key": "SERVICE", "Values": list(service_scope.services)}}
         source_amounts: dict[str, list[str]] = {}
         units: set[str] = set()
         estimated = False
@@ -571,10 +772,18 @@ class CostReportService:
                         amount_string = metric_value.get("Amount")
                         _decimal_from_api(amount_string)
                         unit = metric_value.get("Unit")
-                        if not isinstance(unit, str) or not unit:
+                        if not isinstance(unit, str) or not _CURRENCY_CODE.fullmatch(unit):
                             raise CostReportError(
                                 "INVALID_COST_EXPLORER_RESPONSE",
-                                "Cost Explorer omitted the currency for a service amount. Retry the report.",
+                                "Cost Explorer omitted or returned an invalid currency for a service amount. Retry the report.",
+                                retryable=True,
+                            )
+                        if service_scope is not None and keys[0] not in service_scope.services:
+                            # The query was filtered to the scope, so a group
+                            # outside it means the response cannot be trusted.
+                            raise CostReportError(
+                                "INVALID_COST_EXPLORER_RESPONSE",
+                                "Cost Explorer returned a service outside the requested scope. Retry the report.",
                                 retryable=True,
                             )
                         source_amounts.setdefault(keys[0], []).append(amount_string)
@@ -600,6 +809,13 @@ class CostReportService:
                 retryable=True,
             ) from exc
 
+        if not source_amounts and service_scope is not None:
+            raise CostReportError(
+                "NO_SCOPED_COST_DATA",
+                f"No verified {service_scope.label} cost was found in AWS Cost Explorer for "
+                f"{start.isoformat()} through {end_inclusive.isoformat()}.",
+                retryable=False,
+            )
         if not source_amounts:
             raise CostReportError(
                 "NO_COST_DATA",
@@ -633,6 +849,7 @@ class CostReportService:
             end_exclusive=end_exclusive,
             queried_at=queried_at,
             estimated=estimated,
+            service_scope=service_scope.services if service_scope is not None else None,
         )
         snapshot = CostReportSnapshot(report=report, raw_services=raw_services)
         expires_at = int(queried_at_datetime.timestamp()) + self._ttl_seconds
@@ -679,6 +896,15 @@ class CostReportService:
                 "That cost report snapshot is unavailable or expired. Run a new cost report and try again.",
                 retryable=True,
             )
+        # Under an active scope the stored report must have exactly that scope,
+        # for a bare reuse and for a selection alike. An account-wide report
+        # would overstate a bare reuse, and a selection from it would show a
+        # share whose denominator reveals the account total; a narrower report
+        # would silently drop part of the question.
+        active_scope = _active_service_scope.get()
+        stored_scope = snapshot.report.service_scope
+        if active_scope is not None and (stored_scope is None or set(stored_scope) != set(active_scope.services)):
+            raise _scope_mismatch(active_scope)
         if not service_names:
             logger.info(
                 f"Cost report reused report_id={report_id} start={snapshot.report.period.start} "
@@ -695,6 +921,8 @@ class CostReportService:
                 "One or more requested services are not present in that report snapshot. Check the service names and retry.",
                 retryable=False,
             )
+        if active_scope is not None and not set(resolution.resolved).issubset(active_scope.services):
+            raise _scope_mismatch(active_scope)
         selected: list[RawServiceCost] = [by_name[name] for name in resolution.resolved]
 
         selected_raw = sum((item.amount for item in selected), Decimal("0"))
@@ -719,7 +947,36 @@ class CostReportService:
             amount=_display_decimal(selected_raw, _CENT),
             percentage=_display_decimal(percentage, _PERCENT_TENTH),
             snapshotReused=True,
+            serviceScope=snapshot.report.service_scope,
         )
+
+
+def _scope_mismatch(scope: CostServiceScope) -> CostReportError:
+    return CostReportError(
+        "SCOPE_MISMATCH",
+        f"That report snapshot is not limited to {scope.label}, so it cannot answer a {scope.label} cost "
+        f"question. Ask for {scope.label} cost without a report ID, or name only {scope.label} services.",
+        retryable=False,
+    )
+
+
+# Characters that can change the structure of the rendered Markdown. Service
+# names come from Cost Explorer or a stored snapshot, so they are escaped before
+# they reach a table cell or a list.
+_MARKDOWN_SPECIAL = frozenset("\\`*_{}[]<>()#+!|~")
+
+
+def _markdown_text(value: str) -> str:
+    """Return ``value`` as inert single-line Markdown text."""
+    escaped: list[str] = []
+    for char in value:
+        if char in "\r\n\t" or not char.isprintable():
+            escaped.append(" ")
+        elif char in _MARKDOWN_SPECIAL:
+            escaped.append("\\" + char)
+        else:
+            escaped.append(char)
+    return "".join(escaped)
 
 
 def _cost_report_chart_fence(report: CostReport) -> str:
@@ -760,29 +1017,39 @@ def _cost_report_chart_fence(report: CostReport) -> str:
 
 def render_cost_report(report: CostReport) -> str:
     """Render the immutable user-facing financial section."""
+    total_label = f"{_scope_label(report.service_scope)} total" if report.service_scope else "Total"
+    share_label = f"Share of {total_label}" if report.service_scope else "Share"
     lines = [
         "## Validated AWS Cost Explorer Report",
         "",
         f"**Report ID:** `{report.report_id}`  ",
         f"**Source:** {report.source}  ",
         f"**Metric:** {report.metric}  ",
+    ]
+    if report.service_scope:
+        lines.append(_scope_note(report.service_scope))
+    lines += [
         f"**Period:** {report.period.start} through {report.period.end_inclusive} "
         f"(API end: {report.period.end_exclusive}, exclusive)  ",
         f"**Queried at:** {report.queried_at}  ",
         f"**Estimated:** {'Yes' if report.estimated else 'No'}",
         "",
-        "| Rank | Service | Amount | Share |",
+        f"| Rank | Service | Amount | {share_label} |",
         "| ---: | --- | ---: | ---: |",
     ]
     lines.extend(
-        f"| {service.rank} | {service.service} | {report.currency} {service.amount} | {service.percentage}% |"
+        f"| {service.rank} | {_markdown_text(service.service)} | {report.currency} {service.amount} "
+        f"| {service.percentage}% |"
         for service in report.top_services
     )
+    lines.append("")
+    # A scoped report lists every in-scope service, so an empty "other" bucket
+    # would only add a misleading zero line.
+    if not report.service_scope or Decimal(report.other_services_total) != 0:
+        lines.append(f"**Other services:** {report.currency} {report.other_services_total}  ")
     lines.extend(
         [
-            "",
-            f"**Other services:** {report.currency} {report.other_services_total}  ",
-            f"**Total:** {report.currency} {report.total}  ",
+            f"**{total_label}:** {report.currency} {report.total}  ",
             "**Validation:** Passed; the displayed breakdown reconciles to the total and rankings and shares "
             "were calculated from the same raw snapshot.",
         ]
@@ -803,7 +1070,12 @@ def render_cost_report(report: CostReport) -> str:
 
 def render_cost_report_selection(selection: CostReportSelection) -> str:
     """Render a deterministic follow-up calculation from a cached snapshot."""
-    service_list = ", ".join(selection.services)
+    service_list = ", ".join(_markdown_text(service) for service in selection.services)
+    share_label = (
+        f"Combined share of {_scope_label(selection.service_scope)} total"
+        if selection.service_scope
+        else "Combined share"
+    )
     lines = [
         "## Validated Cost Report Snapshot Calculation",
         "",
@@ -811,9 +1083,10 @@ def render_cost_report_selection(selection: CostReportSelection) -> str:
         f"**Source:** {selection.source}  ",
         f"**Period:** {selection.period.start} through {selection.period.end_inclusive}  ",
         f"**Queried at:** {selection.queried_at}  ",
+        *([_scope_note(selection.service_scope)] if selection.service_scope else []),
         f"**Selected services:** {service_list}  ",
         f"**Combined amount:** {selection.currency} {selection.amount}  ",
-        f"**Combined share:** {selection.percentage}%  ",
+        f"**{share_label}:** {selection.percentage}%  ",
         "**Snapshot reused:** Yes; no new Cost Explorer query was made.",
     ]
     if selection.estimated:
@@ -843,9 +1116,18 @@ def create_cost_report_tool_bundle(
     report_service = service or _cost_report_service
     authoritative_response: list[str] = []
 
-    def record(response: str, start: str | None = None, end_inclusive: str | None = None) -> None:
+    def record(
+        response: str,
+        start: str | None = None,
+        end_inclusive: str | None = None,
+        *,
+        account_backed: bool = False,
+        is_selection: bool = False,
+    ) -> None:
         authoritative_response[:] = [response]
-        _capture_authoritative_response(response, start, end_inclusive)
+        _capture_authoritative_response(
+            response, start, end_inclusive, account_backed=account_backed, is_selection=is_selection
+        )
 
     @tool
     def get_cost_report(
@@ -861,14 +1143,24 @@ def create_cost_report_tool_bundle(
         try:
             snapshot = report_service.create_report(start_date, end_date_inclusive, metric)
             rendered = render_cost_report(snapshot.report)
-            record(rendered, snapshot.report.period.start, snapshot.report.period.end_inclusive)
+            record(
+                rendered,
+                snapshot.report.period.start,
+                snapshot.report.period.end_inclusive,
+                account_backed=snapshot.report.service_scope is None,
+            )
             return {
                 "report": snapshot.report.model_dump(by_alias=True, mode="json"),
                 "validatedFinancialSection": rendered,
             }
         except CostReportError as error:
-            rendered = _render_error(error)
-            record(rendered, start_date, end_date_inclusive)
+            # A refused fresh report must not replace a rendering this request
+            # already produced, such as a successful reuse.
+            # The orchestrator builds a new tool bundle for every cost-specialist
+            # call, so check the request-level capture as well as this bundle.
+            already_rendered = bool(authoritative_response) or _capture_has_rendering()
+            if error.code != "FRESH_COST_REPORT_NOT_ALLOWED" or not already_rendered:
+                record(_render_error(error), start_date, end_date_inclusive)
             return error.as_payload()
 
     @tool
@@ -886,7 +1178,13 @@ def create_cost_report_tool_bundle(
             else:
                 rendered = render_cost_report_selection(result)
                 payload_key = "selection"
-            record(rendered, result.period.start, result.period.end_inclusive)
+            record(
+                rendered,
+                result.period.start,
+                result.period.end_inclusive,
+                account_backed=result.service_scope is None,
+                is_selection=isinstance(result, CostReportSelection),
+            )
             return {
                 payload_key: result.model_dump(by_alias=True, mode="json"),
                 "validatedFinancialSection": rendered,

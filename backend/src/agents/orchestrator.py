@@ -20,6 +20,7 @@ Memory is automatically handled when session_manager is provided.
 
 # Standard library
 import re
+import unicodedata
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -27,7 +28,19 @@ from typing import Any
 from strands import Agent
 
 # Local modules
-from agents.cost_report import CapturedCostRendering, begin_cost_report_capture, finish_cost_report_capture
+from agents.cost_report import (
+    EKS_COST_SCOPE,
+    GAMELIFT_COST_SCOPE,
+    CapturedCostRendering,
+    CostServiceScope,
+    begin_cost_report_capture,
+    combine_cost_service_scopes,
+    finish_cost_report_capture,
+    reset_cost_service_scope,
+    reset_fresh_cost_reports_allowed,
+    set_cost_service_scope,
+    set_fresh_cost_reports_allowed,
+)
 from agents.cost_request_periods import requested_historical_periods
 from agents.cost_specialist import cost_agent
 from agents.eks_specialist import eks_agent
@@ -76,7 +89,7 @@ except ImportError:
     SEMANTIC_MEMORY_AVAILABLE = False
 
 
-_COST_REPORT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9_-])cost-[0-9a-f]{32}(?![A-Za-z0-9_-])", re.IGNORECASE)
+_COST_REPORT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9])cost\s*[-_]?\s*[0-9a-f]{32}(?![0-9a-f])", re.IGNORECASE)
 _COST_REPORT_FOLLOWUP_FAILURE = (
     "## Cost Report Unavailable\n\n"
     "The report follow-up did not complete through the validated snapshot path. "
@@ -217,9 +230,397 @@ _COST_ADVICE_PATTERN = re.compile(
 )
 
 
+# Service scope of a cost question (issue #922). A cost question that names
+# EKS or GameLift, and no other AWS service, gets a report filtered to that
+# service's Cost Explorer line items, so the account total is never shown as
+# that service's cost. Every non-negated EKS or GameLift mention joins the scope
+# ("EKS bill vs GameLift" keeps both).
+#
+# The report stays account-wide when the question also affirmatively asks for
+# account totals, top services or every service, or names another AWS service,
+# because the account report answers all of those parts. An account-wide phrase
+# that is negated ("do not show my total bill; show EKS cost only") does not
+# count, so the narrower explicit scope wins. A negated service ("not EKS") does
+# not join the scope. A negation counts only when it is attached to the phrase
+# ("not EKS", "excluding the EKS", "don't include EKS"), so "I don't know how
+# much EKS costs" and "why is there no EKS cost" still scope to EKS. Bare
+# "kubernetes" is not EKS: self-managed clusters on EC2 bill under other services.
+#
+# Wording-based detection can never be complete, so failure is made safe: when
+# no scope is applied and the question names EKS or GameLift in any form, the
+# account-wide report carries a fixed note saying its total is not that
+# service's cost. Scoping and the note read the same normalized question.
+_EKS_NAME = (
+    r"(?:(?:amazon\s+)?elastic\s+container\s+service\s+for\s+kubernetes"
+    r"|(?:amazon\s+)?elastic\s+kubernetes(?:\s+service)?|e[\s.\-]?k[\s.\-]?s(?:e?s)?)"
+)
+_GAMELIFT_NAME = r"(?:(?:amazon\s+)?game[\s\-]?lift)"
+_SCOPED_SERVICE = rf"(?:{_EKS_NAME}|{_GAMELIFT_NAME})(?:'s|-[a-z]+)?"
+_SCOPE_COST_WORDS = (
+    r"(?:costs?|costing|spend|spending|spent|bills?|billing|billed|charges?|charged|expenses?|"
+    r"expenditures?|fees?|pay|paying|paid|price|priced)"
+)
+# Words that make a question a cost question for scoping.
+_SCOPE_COST_WORD_PATTERN = re.compile(rf"\b{_SCOPE_COST_WORDS}\b|\bhow\s+much\b", re.IGNORECASE)
+# Up to six linking words, never crossing punctuation or a conjunction. Used to
+# keep "total cost of my EKS clusters" from reading as an account total.
+_SCOPE_FILLER = r"(?:(?!(?:and|or|but|plus|then|also)\b)[\w'-]+\s+){0,6}?"
+_SCOPED_SERVICE_MENTION = re.compile(rf"\b(?:(?P<eks>{_EKS_NAME})|(?P<gamelift>{_GAMELIFT_NAME}))\b", re.IGNORECASE)
+_ACCOUNT_SCOPE_PATTERN = re.compile(
+    r"\b(?:all|every|other)\s+(?:of\s+)?(?:(?:my|our|the|aws|amazon)\s+){0,3}services?\b|\bby\s+service\b"
+    r"|\b(?:top|most\s+expensive|biggest|largest)\s+(?:\d+\s+)?(?:aws\s+)?services?\b"
+    r"|\bwhich\s+(?:aws\s+)?services?\b|\bservices?\s+(?:that\s+)?cost\s+the\s+most\b"
+    r"|\b(?:whole|entire|full|overall|global|complete)\s+(?:aws\s+)?"
+    r"(?:account|bills?|spend|spending|costs?|charges?|invoice)\b"
+    r"|\baccount[-\s]wide\b|\baccount\s+total\b|\bacross\s+(?:the|my|our)\s+(?:aws\s+)?account\b"
+    r"|\beverything(?:\s+else)?\b|\brest\s+of\s+(?:the|my|our)\s+(?:aws\s+)?(?:account|bill|spend)\b"
+    # Share and comparison wording needs the account report: a scoped report
+    # would show the service as 100% of a total that is only itself.
+    r"|\b(?:percent(?:age)?|share|fraction|proportion|portion)\s+of\b|\bhow\s+much\s+of\s+(?:my|our|the)\b"
+    r"|\b(?:vs\.?|versus|compared\s+(?:to|with)|relative\s+to)\s+(?:my|our|the)\s+(?:aws\s+)?total\b",
+    re.IGNORECASE,
+)
+# "total cost" asks for the account total unless a scoped service is attached:
+# "total cost of my EKS clusters" (lookahead) or "my EKS total cost" (checked
+# against the text before the match).
+_ACCOUNT_TOTAL_PATTERN = re.compile(
+    rf"\btotal\s+(?:aws\s+)?(?:bills?|costs?|spend|spending|charges?|fees?)\b"
+    rf"(?!\s+(?:of|for|on|from)\s+{_SCOPE_FILLER}{_SCOPED_SERVICE})",
+    re.IGNORECASE,
+)
+_SERVICE_BEFORE_TOTAL = re.compile(
+    rf"\b{_SCOPED_SERVICE}\s+(?:(?!(?:and|or|but|plus|then|also)\b)[\w'-]+\s+){{0,2}}$", re.IGNORECASE
+)
+# Other AWS services, as standalone words only ("prod-ec2" is a resource name,
+# not EC2). Naming one in a cost question keeps the account report, which lists
+# every service, instead of a scope that would drop it.
+_OTHER_SERVICE_PATTERN = re.compile(
+    r"(?<![\w-])(?:ec2|rds|aurora|s3|lambda|dynamodb|cloudfront|ecs|fargate|elb|alb|nlb|load\s+balancers?|"
+    r"cloudwatch|bedrock|agentcore|sagemaker|ebs|efs|nat\s+gateways?|redshift|elasticache|route\s*53|"
+    r"vpc|kms|inspector|guardduty|cloudtrail|cloudformation|data\s+transfer)(?![\w-])",
+    re.IGNORECASE,
+)
+# A negation attached to the phrase that follows it: a negating word, an
+# optional verb such as "include" or "show", then at most three articles or
+# possessives, ending right where the phrase starts.
+_ATTACHED_NEGATION = re.compile(
+    r"\b(?P<word>not|no|never|without|exclud(?:e|es|ing)|except(?:\s+for)?|besides|minus|other\s+than|"
+    r"outside(?:\s+of)?|apart\s+from|aside\s+from|leav(?:e|es|ing)\s+out|but|bar|"
+    r"don'?t|do\s+not|skip|ignore)\s+"
+    r"(?:(?:include|including|count|counting|show|showing|want|need|add|adding|list|listing)\s+)?"
+    r"(?:(?:the|my|our|any|all|of|on|for|in|from|me|us)\s+){0,3}$",
+    re.IGNORECASE,
+)
+# "no EKS cost" asks about a missing charge, so "no" there does not exclude EKS.
+_COST_WORD_AFTER_SERVICE = re.compile(rf"^(?:'s)?\s+{_SCOPE_COST_WORDS}\b", re.IGNORECASE)
+_DOTTED_ACRONYM = re.compile(r"\b(?:[A-Za-z]\.){2,}(?:[A-Za-z]\b\.?)?")
+# Invisible characters that are not Unicode "format" (Cf) characters but are
+# still default-ignorable: combining grapheme joiner, Hangul fillers, Khmer
+# inherent vowels, Mongolian variation selectors and variation selectors.
+_EXTRA_IGNORABLE = frozenset(
+    [0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x3164, 0xFFA0]
+    + list(range(0x180B, 0x1810))
+    + list(range(0xFE00, 0xFE10))
+    + list(range(0xE0100, 0xE01F0))
+)
+
+
+def _normalize_question(query: str) -> str:
+    """Return the question in the one form both scoping and the account-report note read.
+
+    Applies NFKC (so full-width and compatibility letters become ASCII), drops
+    zero-width and other default-ignorable characters, turns other control
+    characters into spaces and every dash into "-", collapses dotted acronyms
+    ("E.K.S." to "EKS") and collapses runs of whitespace.
+    """
+    text = unicodedata.normalize("NFKC", query)
+    kept: list[str] = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category == "Cf" or ord(char) in _EXTRA_IGNORABLE:
+            continue
+        if category == "Cc":
+            kept.append(" ")
+        elif category == "Pd":
+            # Every dash look-alike ("‐", "–", ...) reads as "-".
+            kept.append("-")
+        else:
+            kept.append(char)
+    text = _DOTTED_ACRONYM.sub(lambda match: match.group(0).replace(".", ""), "".join(kept))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _is_negated(query: str, start: int) -> bool:
+    """Return whether a negation is attached directly to the phrase starting at ``start``."""
+    return _ATTACHED_NEGATION.search(query[:start]) is not None
+
+
+def _is_negated_mention(query: str, mention: re.Match[str]) -> bool:
+    """Return whether an EKS or GameLift mention is excluded by an attached negation."""
+    negation = _ATTACHED_NEGATION.search(query[: mention.start()])
+    if negation is None:
+        return False
+    if negation.group("word").casefold() == "no" and _COST_WORD_AFTER_SERVICE.match(query[mention.end() :]):
+        return False
+    return True
+
+
+def _affirmative(pattern: re.Pattern[str], query: str) -> list[re.Match[str]]:
+    return [match for match in pattern.finditer(query) if not _is_negated(query, match.start())]
+
+
+def _asks_for_account_total(query: str) -> bool:
+    if _affirmative(_ACCOUNT_SCOPE_PATTERN, query):
+        return True
+    return any(
+        _SERVICE_BEFORE_TOTAL.search(query[: match.start()]) is None
+        for match in _affirmative(_ACCOUNT_TOTAL_PATTERN, query)
+    )
+
+
+def _scoped_services_in(text: str) -> list[CostServiceScope]:
+    scopes: list[CostServiceScope] = []
+    for mention in _SCOPED_SERVICE_MENTION.finditer(text):
+        scope = EKS_COST_SCOPE if mention.group("eks") else GAMELIFT_COST_SCOPE
+        if scope not in scopes:
+            scopes.append(scope)
+    return scopes
+
+
+# Detection is best effort. Wording and Unicode can always defeat a regex
+# classifier, and no confusables table is attempted here. The safety net is
+# the fixed account-report note: when no scope is applied, the account report
+# says its total is not EKS or GameLift cost. A question that looks crafted to
+# dodge detection (letters from more than one script, combining marks, or
+# bidirectional controls) is never scoped and always gets that note.
+_BIDI_CONTROLS = frozenset([0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)])
+_CLAUSE_BREAK = re.compile(r"[,;.!?:]|\b(?:and|or|but|also|then|while|whereas|so)\b", re.IGNORECASE)
+_SCOPED_SERVICE_LIST = re.compile(
+    rf"\b{_SCOPED_SERVICE}(?:\s*(?:,\s*(?:and\s+)?(?:of\s+)?|&\s*|\band\s+(?:of\s+)?|\bor\s+|\bvs\.?\s+|"
+    rf"\bversus\s+)\s*{_SCOPED_SERVICE})*\b",
+    re.IGNORECASE,
+)
+_WORD = re.compile(r"[\w'-]+")
+_COST_TOKEN = re.compile(rf"^{_SCOPE_COST_WORDS}$", re.IGNORECASE)
+# A cost word counts as attached to a service when at most this many words sit
+# between them in the same clause, and none of them is "than".
+_MAX_ATTACHED_GAP = 6
+_PLACEHOLDER = "zzscopedservicezz"
+
+
+def _script_of(char: str) -> str:
+    name = unicodedata.name(char, "")
+    return name.split(" ", 1)[0] if name else ""
+
+
+def _looks_evasive(query: str) -> bool:
+    """Return whether the question mixes scripts or carries combining marks or bidi controls."""
+    text = unicodedata.normalize("NFKC", query)
+    scripts: set[str] = set()
+    for char in text:
+        code = ord(char)
+        if code in _BIDI_CONTROLS:
+            return True
+        category = unicodedata.category(char)
+        if category in ("Mn", "Me") and code not in _EXTRA_IGNORABLE:
+            return True
+        if char.isalpha():
+            scripts.add(_script_of(char))
+    return len(scripts) > 1
+
+
+# A cost clause that starts with one of these is a refusal ("do not show my
+# total bill"), so it does not need a scoped service. A bare "no" is left out:
+# "no idea what EKS costs" is still a cost question about EKS.
+_NEGATED_CLAUSE = re.compile(
+    r"^\s*(?:please\s+)?(?:do\s+not|don'?t|not|never|without|exclud\w*|except|skip|ignore)\b", re.IGNORECASE
+)
+# A cost clause with no service of its own that refers back with a pronoun
+# ("How much is it?") neither scopes nor blocks the scope.
+_PRONOUN = re.compile(r"\b(?:it|they|them|those|these|that)\b", re.IGNORECASE)
+_PLACEHOLDER_INDEX = re.compile(rf"{_PLACEHOLDER}(\d+)x")
+
+
+# Nouns that turn a cost word into the name of a data source ("billing data",
+# "cost details") rather than a cost the question asks for.
+_SOURCE_NOUNS = frozenset(
+    ["data", "details", "detail", "information", "info", "records", "record", "history", "sources", "source"]
+)
+
+
+def _is_source_cost_word(words: list[str], index: int) -> bool:
+    return index + 1 < len(words) and words[index + 1] in _SOURCE_NOUNS
+
+
+def _cost_positions(words: list[str]) -> list[int]:
+    return [
+        index
+        for index, word in enumerate(words)
+        if _COST_TOKEN.match(word) or (word == "much" and index > 0 and words[index - 1] == "how")
+    ]
+
+
+def _requested_cost_service_scope(query: str) -> CostServiceScope | None:
+    """Return the service scope a cost question names, or ``None`` for account-wide.
+
+    The question is split into clauses. Every affirmative clause with a cost
+    word must resolve to EKS or GameLift with a cost word attached to the
+    service (at most six words away and not across "than"). If any cost clause
+    names something else ("API Gateway cost", "my AWS bill") or nothing at all,
+    the question stays account-wide and the account report carries the note.
+    """
+    if _looks_evasive(query):
+        return None
+    text = _normalize_question(query)
+    if _SCOPE_COST_WORD_PATTERN.search(text) is None:
+        return None
+    if _asks_for_account_total(text) or _affirmative(_OTHER_SERVICE_PATTERN, text):
+        return None
+
+    service_lists: list[tuple[list[CostServiceScope], bool]] = []
+
+    def mark(service_list: re.Match[str]) -> str:
+        mention = _SCOPED_SERVICE_MENTION.match(text, service_list.start())
+        negated = mention is None or _is_negated_mention(text, mention)
+        service_lists.append((_scoped_services_in(service_list.group(0)), negated))
+        return f" {_PLACEHOLDER}{len(service_lists) - 1}x "
+
+    marked = _SCOPED_SERVICE_LIST.sub(mark, text)
+    scopes: list[CostServiceScope] = []
+    for clause in _CLAUSE_BREAK.split(marked):
+        words = [word.casefold() for word in _WORD.findall(clause)]
+        costs = _cost_positions(words)
+        if not costs or _NEGATED_CLAUSE.match(clause):
+            continue
+        attached: list[CostServiceScope] = []
+        for index, word in enumerate(words):
+            placeholder = _PLACEHOLDER_INDEX.fullmatch(word)
+            if placeholder is None:
+                continue
+            listed, negated = service_lists[int(placeholder.group(1))]
+            if negated:
+                continue
+            for cost in costs:
+                low, high = sorted((index, cost))
+                between = words[low + 1 : high]
+                if len(between) <= _MAX_ATTACHED_GAP and "than" not in between:
+                    attached.extend(listed)
+                    break
+        if attached:
+            scopes.extend(scope for scope in attached if scope not in scopes)
+        elif all(_is_source_cost_word(words, cost) for cost in costs):
+            # "Use only billing data you can verify" or "Show billing details"
+            # names a data source, not a cost to report, so it neither scopes
+            # nor cancels a scope attached in another clause.
+            continue
+        elif not (_PRONOUN.search(clause) and _PLACEHOLDER not in clause):
+            # A cost clause about something other than EKS or GameLift.
+            return None
+    return combine_cost_service_scopes(scopes)
+
+
+# The note's trigger is deliberately wider than scoping: any EKS, GameLift,
+# Kubernetes, k8s, cluster, game server or fleet wording, negated or not.
+_NOTE_EKS_MENTION = re.compile(rf"\b(?:{_EKS_NAME}|kubernetes|k8s|clusters?)\b", re.IGNORECASE)
+_NOTE_GAMELIFT_MENTION = re.compile(rf"\b(?:{_GAMELIFT_NAME}s?|game\s+servers?|fleets?)\b", re.IGNORECASE)
+
+
+# For the note only, protected terms are also matched after separators are
+# stripped, so "E/K/S", "E (K) S", "Game(Lift)", "Kuber/netes" or "clu ster"
+# still get the note. Every character that is not a letter or digit counts as a
+# separator: spaces, punctuation, brackets, quotes, symbols and emoji. This is
+# deliberately loose: a false-positive note is harmless, a missing one is not.
+# Scoping never reads these forms.
+_NOTE_SEPARATORS = re.compile(r"[^0-9a-z]+")
+_NOTE_TERMS_JOINED = (
+    ("EKS", ("kubernetes", "k8s", "cluster", "elastickubernetes", "elasticcontainerserviceforkubernetes")),
+    ("GameLift", ("gamelift", "gameserver", "fleet")),
+)
+# "eks" is short enough to sit inside ordinary words ("weeks"), so it is only
+# matched as a standalone token: after non-space separators inside a word are
+# removed ("e/k/s"), or after every separator becomes a space and runs of
+# single characters are joined ("e (k) s").
+_NOTE_EKS_TOKEN = re.compile(r"(?<![0-9a-z])eks(?:e?s)?(?![0-9a-z])")
+_NOTE_SYMBOLS_INSIDE_WORD = re.compile(r"(?<=[0-9a-z])[^0-9a-z\s]+(?=[0-9a-z])")
+_NOTE_SINGLE_CHARACTER_RUN = re.compile(r"(?<![0-9a-z])[0-9a-z](?:\s+[0-9a-z](?![0-9a-z]))+")
+
+
+def _note_labels_from_joined_forms(text: str) -> list[str]:
+    lowered = text.casefold()
+    joined = _NOTE_SEPARATORS.sub("", lowered)
+    symbols_removed = _NOTE_SYMBOLS_INSIDE_WORD.sub("", lowered)
+    spaced = _NOTE_SINGLE_CHARACTER_RUN.sub(
+        lambda match: re.sub(r"\s+", "", match.group(0)), _NOTE_SEPARATORS.sub(" ", lowered)
+    )
+    labels: list[str] = []
+    for label, terms in _NOTE_TERMS_JOINED:
+        if any(term in joined for term in terms):
+            labels.append(label)
+    if "EKS" not in labels and any(_NOTE_EKS_TOKEN.search(form) for form in (symbols_removed, spaced)):
+        labels.insert(0, "EKS")
+    return labels
+
+
+def _note_label(query: str) -> str | None:
+    """Return the service label the account-report note names, or ``None`` for no note."""
+    text = _normalize_question(query)
+    labels = [
+        label
+        for label, pattern in (("EKS", _NOTE_EKS_MENTION), ("GameLift", _NOTE_GAMELIFT_MENTION))
+        if pattern.search(text)
+    ]
+    for label in _note_labels_from_joined_forms(text):
+        if label not in labels:
+            labels.append(label)
+    labels.sort(key=("EKS", "GameLift").index)
+    if labels:
+        return " and ".join(labels)
+    if _looks_evasive(query):
+        return "EKS or GameLift"
+    return None
+
+
+def _label_unscoped_account_report(section: str, query: str, renderings: list[CapturedCostRendering]) -> str:
+    """Prefix a fixed note when account-backed figures answer a question that mentions EKS or GameLift.
+
+    Whether the section is account-backed comes from the capture's typed
+    metadata, never from the rendered text: an account-wide report, or a
+    selection reused from one, is account-backed. The note fires for any
+    mention, negated or not, and for any question that looks crafted to dodge
+    detection, because scope detection can miss a phrasing.
+    """
+    backed = [
+        entry
+        for entry in renderings
+        if entry.account_backed and entry.rendering.strip() and entry.rendering.strip() in section
+    ]
+    if not backed:
+        return section
+    label = _note_label(query)
+    if label is None:
+        return section
+    if all(entry.is_selection for entry in backed):
+        note = (
+            f"**Note:** This validated selection comes from a whole-AWS-account report, and its share is of the "
+            f"account total, not of {label} cost alone. Ask about {label} cost on its own for a {label}-only total."
+        )
+    else:
+        note = (
+            f"**Note:** This validated report covers the whole AWS account. Its total is not {label} cost. "
+            f"Ask about {label} cost on its own for a {label}-only total."
+        )
+    return f"{note}\n\n{section}"
+
+
 def _is_cost_report_followup(query: str) -> bool:
-    """Return whether a query references a production-format cost report ID."""
-    return _COST_REPORT_ID_PATTERN.search(query) is not None
+    """Return whether a query references a cost report ID.
+
+    The question is normalized first, and spaces or an underscore around the
+    hyphen are tolerated, so a look-alike dash or an invisible character
+    cannot make a follow-up read as a fresh question and re-enable fresh
+    reports.
+    """
+    return _COST_REPORT_ID_PATTERN.search(_normalize_question(query)) is not None
 
 
 def _is_operational_identifier_query(query: str) -> bool:
@@ -571,8 +972,23 @@ def run_orchestrator(query: str, context: dict = None):
         cost_report_capture = begin_cost_report_capture()
         specialist_capture = begin_specialist_capture()
         guardrail_intervened = False
+        # The scope is detected from the question even on a report-ID follow-up,
+        # so reuse in that turn is checked against it. A follow-up may only
+        # reuse reports: a fresh report would use dates the model picks, not
+        # the referenced report's period, and an unfiltered one could answer a
+        # scoped question with the account total.
+        cost_service_scope = _requested_cost_service_scope(query)
+        fresh_reports_allowed = not cost_report_followup
+        if cost_service_scope is not None:
+            logger.info(f"Cost reports in this request are scoped to {cost_service_scope.label}")
         try:
-            response: Any = agent(query)
+            scope_token = set_cost_service_scope(cost_service_scope)
+            fresh_token = set_fresh_cost_reports_allowed(fresh_reports_allowed)
+            try:
+                response: Any = agent(query)
+            finally:
+                reset_fresh_cost_reports_allowed(fresh_token)
+                reset_cost_service_scope(scope_token)
             guardrail_intervened = getattr(response, "stop_reason", None) == "guardrail_intervened"
         except Exception as exc:
             authoritative_cost_response = finish_cost_report_capture(cost_report_capture)
@@ -589,7 +1005,7 @@ def run_orchestrator(query: str, context: dict = None):
                     "Orchestrator failed after a validated cost report; returning the deterministic rendering"
                 )
                 response = _compose_final_response(
-                    authoritative_cost_response,
+                    _label_unscoped_account_report(authoritative_cost_response, query, cost_report_capture.renderings),
                     specialist_outputs,
                     cost_only=cost_report_followup,
                 )
@@ -643,7 +1059,7 @@ def run_orchestrator(query: str, context: dict = None):
                 # no model can replace or independently calculate those values
                 # while multi-specialist context is preserved.
                 response = _compose_final_response(
-                    authoritative_cost_response,
+                    _label_unscoped_account_report(authoritative_cost_response, query, cost_report_capture.renderings),
                     specialist_outputs,
                     cost_only=cost_report_followup,
                 )

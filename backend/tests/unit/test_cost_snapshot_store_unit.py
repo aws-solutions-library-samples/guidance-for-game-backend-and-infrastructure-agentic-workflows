@@ -142,7 +142,8 @@ class TestSerialization:
 
     def test_persisted_payload_omits_raw_source_amounts(self):
         payload = json.loads(snapshot_to_json(_make_snapshot()))
-        assert set(payload) == {"report", "services"}
+        assert set(payload) == {"report", "scopeKind", "services"}
+        assert payload["scopeKind"] == "account"
         for entry in payload["services"]:
             assert set(entry) == {"service", "amount"}
 
