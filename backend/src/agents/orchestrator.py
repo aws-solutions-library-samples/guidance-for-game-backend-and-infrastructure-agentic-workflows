@@ -417,6 +417,28 @@ def _compose_final_response(
     return "\n\n".join([*non_cost_sections, authoritative_section.strip()])
 
 
+def _finish_turn(agent: Any, session_manager: Any, turn_token: Any, replacement_text: str | None) -> None:
+    """Commit the staged turn, scrubbed when the model's reply was replaced.
+
+    ``replacement_text`` is the text the user was shown when it is not the
+    model's own reply, else ``None``. Only the staged session turn is scrubbed
+    (every assistant text and reasoning block, every tool input and every tool
+    result added during the invocation). The agent's own ``messages`` are not:
+    the agent is built for this request and dropped when it returns, so stored
+    session history is the only way a turn reaches a later one. A failed
+    session write is logged and does not fail the request; because only
+    scrubbed copies are written, it cannot store withheld text, and the next
+    restore repairs any role run a partial write leaves.
+    """
+    commit_turn = getattr(session_manager, "commit_turn", None)
+    if commit_turn is None:
+        return
+    try:
+        commit_turn(agent, replacement_text, token=turn_token)
+    except Exception as exc:
+        log_sanitized_exception(logger, "Session turn was not fully stored", exc)
+
+
 def run_orchestrator(query: str, context: dict = None):
     """
     Orchestrator with native AgentCore Memory integration.
@@ -496,6 +518,7 @@ def run_orchestrator(query: str, context: dict = None):
             memory_actor = None
 
         # Create agent with or without memory
+        session_manager = None
         if USE_BEDROCK_SESSIONS and BEDROCK_AGENTCORE_MEMORY_ID and memory_actor and session_id:
             # Use native AgentCore Memory integration
             logger.debug("🧠 Creating agent with AgentCore Memory")
@@ -549,6 +572,7 @@ def run_orchestrator(query: str, context: dict = None):
             except Exception as e:
                 log_sanitized_exception(logger, "⚠️ Memory setup failed, using fallback", e)
                 agent = None
+                session_manager = None
         else:
             logger.debug("ℹ️  Memory not configured, using agent without memory")
             agent = None
@@ -571,8 +595,14 @@ def run_orchestrator(query: str, context: dict = None):
         cost_report_capture = begin_cost_report_capture()
         specialist_capture = begin_specialist_capture()
         guardrail_intervened = False
+        # Stage the turn: no message reaches session memory until the reply
+        # the user sees is known (#923).
+        model_response: Any = None
+        begin_turn = getattr(session_manager, "begin_turn", None)
+        turn_token = begin_turn() if begin_turn is not None else None
         try:
             response: Any = agent(query)
+            model_response = response
             guardrail_intervened = getattr(response, "stop_reason", None) == "guardrail_intervened"
         except Exception as exc:
             authoritative_cost_response = finish_cost_report_capture(cost_report_capture)
@@ -627,7 +657,12 @@ def run_orchestrator(query: str, context: dict = None):
                 response = _compose_advisory_response(specialist_outputs, forecast_request=forecast_request)
             else:
                 # Pure operational failure with no cost involvement: preserve the
-                # existing behavior and surface the error.
+                # existing behavior and surface the error. Nothing from the
+                # turn is stored: the manager is per request and is dropped
+                # uncommitted. Discarding here only makes that explicit.
+                discard_turn = getattr(session_manager, "discard_turn", None)
+                if discard_turn is not None:
+                    discard_turn(turn_token)
                 raise
         else:
             authoritative_cost_response = finish_cost_report_capture(cost_report_capture)
@@ -675,6 +710,12 @@ def run_orchestrator(query: str, context: dict = None):
                     response = _cost_guidance(forecast_request)
                 elif contains_unvalidated_financial_content(str(response)):
                     response = withheld_financial_reply_notice()
+
+        # One post-processing step for the success and handled-exception paths.
+        # When the user sees anything other than the model's own reply, nothing
+        # the model wrote this turn may reach a later turn (#923). An unhandled
+        # exception re-raises above and never commits, so that turn is not stored.
+        _finish_turn(agent, session_manager, turn_token, None if response is model_response else str(response))
 
         # Extract and save semantic memories for LTM (non-blocking). Retrieved
         # memory reaches the model outside the input Guardrail, so a turn the
