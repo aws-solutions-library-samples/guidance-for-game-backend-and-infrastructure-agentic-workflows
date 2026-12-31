@@ -39,7 +39,32 @@ if TYPE_CHECKING:
 # not-yet-upgraded worker. Do NOT switch to rejecting every prior version at
 # once — that would strand in-flight report IDs. A version this reader does not
 # recognize still fails closed (returns not-found), which is safe.
-SNAPSHOT_SCHEMA_VERSION = "1.0"
+#
+# Version 2.0 adds a required ``scopeKind`` ("account" or "services") to the
+# payload, so an account-wide snapshot and a service-scoped snapshot whose scope
+# was removed can no longer look alike. Readers before 2.0 accept only "1.0", so
+# they reject 2.0 records (not-found) instead of rendering a scoped snapshot as
+# account-wide during a rolling deployment.
+#
+# Exception to the rolling-window policy above: this reader does NOT accept
+# "1.0". A 1.0 record has no scope kind, so accepting it would let a scoped 2.0
+# record relabeled as 1.0, with its scope removed, read as account-wide.
+# Snapshots are short-lived cache entries (one TTL), so a 1.0 record written
+# before the upgrade, and a new record read by a not-yet-upgraded worker during
+# the deploy, both resolve to not-found and the user asks again.
+SNAPSHOT_SCHEMA_VERSION = "2.0"
+
+# Trust assumption: the snapshot table is written only by this service's
+# runtime role. These checks catch corruption and inconsistent records; they do
+# not authenticate a record. A party with write access to the table could store
+# a self-consistent forged record (for example a scoped report with scopeKind
+# and serviceScope both rewritten to account-wide), and nothing here would
+# detect it. Resisting that needs records signed with a server-held key, which
+# this guidance does not implement.
+
+# Values of the 2.0 payload's ``scopeKind`` field.
+SCOPE_KIND_ACCOUNT = "account"
+SCOPE_KIND_SERVICES = "services"
 
 # DynamoDB attribute names. Kept here so the table, IAM, and serialization stay
 # in agreement.
@@ -107,6 +132,7 @@ def snapshot_to_json(snapshot: "CostReportSnapshot") -> str:
 
     payload = {
         "report": snapshot.report.model_dump(by_alias=True, mode="json"),
+        "scopeKind": SCOPE_KIND_SERVICES if snapshot.report.service_scope is not None else SCOPE_KIND_ACCOUNT,
         "services": services,
     }
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=True, sort_keys=True)
@@ -146,7 +172,7 @@ def _parse_period_dates(report: Any) -> tuple[Any, Any, Any]:
     return start, end_inclusive, end_exclusive
 
 
-def snapshot_from_json(text: str) -> "CostReportSnapshot":
+def snapshot_from_json(text: str, schema_version: str = SNAPSHOT_SCHEMA_VERSION) -> "CostReportSnapshot":
     """Reconstruct a snapshot from its JSON string, revalidating every invariant.
 
     The stored report is only trusted if the canonical report rebuilt from the
@@ -154,18 +180,16 @@ def snapshot_from_json(text: str) -> "CostReportSnapshot":
     logic used at creation — is byte-for-byte identical to it. This rechecks the
     ranking, rounding, totals, and percentage reconciliation deterministically.
 
+    ``schema_version`` is the record's stored schema version. Only 2.0 is
+    accepted, and its payload must carry a ``scopeKind`` that agrees with the
+    report's service scope.
+
     Raises:
         SnapshotSerializationError: if the payload is malformed, inconsistent,
             or fails re-validation.
     """
     # Local modules
-    from agents.cost_report import (
-        CostReport,
-        CostReportError,
-        CostReportSnapshot,
-        RawServiceCost,
-        _build_report,
-    )
+    from agents.cost_report import CostReport, CostReportError, CostReportSnapshot, RawServiceCost, _build_report
 
     try:
         payload = json.loads(text)
@@ -182,6 +206,7 @@ def snapshot_from_json(text: str) -> "CostReportSnapshot":
 
     _validate_report_metadata(report)
     start, end_inclusive, end_exclusive = _parse_period_dates(report)
+    service_scope = _validate_scope_kind(payload, report.service_scope, schema_version)
 
     service_entries = payload["services"]
     if not isinstance(service_entries, list) or not service_entries:
@@ -202,6 +227,11 @@ def snapshot_from_json(text: str) -> "CostReportSnapshot":
         # source_amounts is intentionally not persisted; reuse only needs the
         # canonical aggregate. Restore with an empty tuple.
         raw_services.append(RawServiceCost(service=service, source_amounts=(), amount=amount))
+
+    # A scoped report's query was filtered to its scope, so every stored service
+    # must belong to it.
+    if service_scope is not None and not seen.issubset(service_scope):
+        raise SnapshotSerializationError("snapshot service is outside the report's service scope")
 
     # Rebuild the canonical report from the persisted aggregates and require an
     # exact match. _build_report re-runs every deterministic invariant and raises
@@ -227,6 +257,7 @@ def snapshot_from_json(text: str) -> "CostReportSnapshot":
             end_exclusive=end_exclusive,
             queried_at=report.queried_at,
             estimated=report.estimated,
+            service_scope=service_scope,
         )
     except CostReportError as exc:
         raise SnapshotSerializationError("stored report failed deterministic re-validation") from exc
@@ -239,6 +270,28 @@ def snapshot_from_json(text: str) -> "CostReportSnapshot":
         raise SnapshotSerializationError("stored report does not match its canonical reconstruction")
 
     return CostReportSnapshot(report=report, raw_services=tuple(raw_services))
+
+
+def _validate_scope_kind(
+    payload: dict[str, Any], scope: tuple[str, ...] | None, schema_version: str
+) -> tuple[str, ...] | None:
+    """Check the payload's scope kind against the report's scope; return the scope.
+
+    The report model has already checked that a scope names only registered
+    services, without repeats, within the registry's size.
+
+    Raises:
+        SnapshotSerializationError: if the schema version is unknown or the scope
+            kind is missing or disagrees with the report.
+    """
+    if schema_version != SNAPSHOT_SCHEMA_VERSION:
+        raise SnapshotSerializationError("unsupported snapshot schema version")
+    kind = payload.get("scopeKind")
+    if kind == SCOPE_KIND_ACCOUNT and scope is None:
+        return None
+    if kind == SCOPE_KIND_SERVICES and scope is not None:
+        return tuple(scope)
+    raise SnapshotSerializationError("snapshot scope kind is missing or disagrees with the report")
 
 
 def estimate_item_size(item: dict[str, Any]) -> int:
@@ -295,7 +348,7 @@ def record_from_item(item: dict[str, Any]) -> "SnapshotRecord | None":
         return None
 
     try:
-        snapshot = snapshot_from_json(snapshot_text)
+        snapshot = snapshot_from_json(snapshot_text, schema_version)
     except SnapshotSerializationError:
         return None
 
